@@ -1202,6 +1202,8 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
             return fail(ErrorCode::InvalidRequest, "a radio button turns off when another one is turned on");
         }
         let state = || el.attr("AXValue").ok().and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)));
+        // A page that is still redrawing gives no state for a moment.
+        wait_for(400, || state().is_some());
         if state().ok_or_else(|| unconfirmed(&format!("the {kind} state")))? != i64::from(on) {
             press(t, el, &node.role, &name)?;
             if !wait_for(400, || state() == Some(i64::from(on))) {
