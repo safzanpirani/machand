@@ -1,0 +1,5 @@
+/target
+/dist
+*.log
+*.sock
+.DS_Store

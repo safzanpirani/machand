@@ -1,0 +1,82 @@
+//! Accessibility roles as the names agents already know from Windows, and what each control does.
+
+/// What one press does to a control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Press {
+    /// Its press action.
+    Press,
+    /// A row or item is selected, as a single click would.
+    Select,
+    /// Decoration: the press belongs to its parent.
+    Parent,
+    /// A press means something else here (a caret, a drag, the page).
+    None,
+}
+
+/// The common name of an accessibility role. Unknown roles keep their own name without `AX`.
+#[must_use]
+pub fn common_role(role: &str, subrole: &str) -> String {
+    let name = match (role, subrole) {
+        ("AXRadioButton", "AXTabButton") => "TabItem",
+        ("AXCheckBox", "AXSwitch" | "AXToggle") | ("AXSwitch", _) => "CheckBox",
+        ("AXRow", "AXOutlineRow") => "TreeItem",
+        ("AXTextField" | "AXTextArea" | "AXSearchField" | "AXSecureTextField", _) => "Edit",
+        ("AXStaticText", _) => "Text",
+        ("AXDisclosureTriangle" | "AXColorWell", _) => "Button",
+        ("AXPopUpButton", _) => "PopUpButton",
+        ("AXLink", _) => "Hyperlink",
+        ("AXRow", _) => "ListItem",
+        ("AXOutline", _) => "Tree",
+        ("AXTabGroup", _) => "Tab",
+        ("AXMenuBarItem", _) => "MenuItem",
+        ("AXToolbar", _) => "ToolBar",
+        ("AXSheet" | "AXDrawer", _) => "Window",
+        ("AXScrollArea" | "AXSplitGroup" | "AXLayoutArea" | "AXLayoutItem", _) => "Pane",
+        ("AXIncrementor", _) => "Spinner",
+        ("AXWebArea", _) => "Document",
+        ("AXProgressIndicator" | "AXBusyIndicator", _) => "ProgressBar",
+        ("AXUnknown" | "", _) => "Custom",
+        _ => role.strip_prefix("AX").unwrap_or(role),
+    };
+    name.to_string()
+}
+
+#[must_use]
+pub fn press_of(role: &str) -> Press {
+    match role {
+        "Button" | "MenuButton" | "PopUpButton" | "CheckBox" | "RadioButton" | "TabItem"
+        | "Hyperlink" | "MenuItem" | "DockItem" => Press::Press,
+        "ListItem" | "TreeItem" => Press::Select,
+        "Text" | "Image" | "Group" | "Pane" | "Custom" | "Cell" | "Heading" => Press::Parent,
+        _ => Press::None,
+    }
+}
+
+/// Whether a click opens something that takes the keyboard until it closes.
+#[must_use]
+pub fn opens_menu(role: &str) -> bool {
+    matches!(role, "PopUpButton" | "MenuButton" | "MenuItem")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roles_use_the_windows_names_and_unknown_ones_survive() {
+        assert_eq!(common_role("AXRadioButton", "AXTabButton"), "TabItem");
+        assert_eq!(common_role("AXRadioButton", ""), "RadioButton");
+        assert_eq!(common_role("AXTextArea", ""), "Edit");
+        assert_eq!(common_role("AXRow", "AXOutlineRow"), "TreeItem");
+        assert_eq!(common_role("AXLevelIndicator", ""), "LevelIndicator");
+        assert_eq!(common_role("", ""), "Custom");
+    }
+
+    #[test]
+    fn a_press_selects_rows_and_never_lands_on_a_text_field() {
+        assert_eq!(press_of("ListItem"), Press::Select);
+        assert_eq!(press_of("Cell"), Press::Parent);
+        assert_eq!(press_of("Edit"), Press::None);
+        assert_eq!(press_of("Document"), Press::None);
+    }
+}

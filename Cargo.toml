@@ -1,0 +1,27 @@
+[package]
+name = "machand"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Mac computer-use daemon for agents: reads and drives app windows in the background"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The request format, element ledger, diffs and listings, shared with the Windows daemon.
+winhand-proto = { git = "https://github.com/safzanpirani/winhand", rev = "409e692ad86e2d684cf1473931de3d617adb697c" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+jpeg-encoder = "0.7.1"
+objc2 = "0.6"
+png = "0.18.1"
+
+[lints.clippy]
+missing_safety_doc = "allow"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,271 @@
+//! The daemon: one owner-only socket, one request per connection turn, one engine.
+
+use crate::mac::ax::Ax;
+use crate::mac::engine::{Engine, launch, wait_change};
+use crate::mac::{input, screen};
+use crate::socket_path;
+use serde_json::{Value, json};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use winhand_proto::protocol::*;
+use winhand_proto::wire::{read_frame_bounded, write_frame};
+
+static ENGINE: OnceLock<Mutex<Engine>> = OnceLock::new();
+static STARTED: OnceLock<Instant> = OnceLock::new();
+
+type Done<T> = Result<T, RpcError>;
+
+fn engine() -> &'static Mutex<Engine> {
+    ENGINE.get_or_init(|| Mutex::new(Engine::new()))
+}
+
+fn locked_engine() -> std::sync::MutexGuard<'static, Engine> {
+    engine().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub fn serve() -> Result<(), String> {
+    let path = socket_path();
+    let dir = path.parent().ok_or("no folder for the socket")?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    if UnixStream::connect(&path).is_ok() {
+        return Err(format!("another machand already answers on {}", path.display()));
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    STARTED.get_or_init(Instant::now);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || client(stream));
+        }
+    });
+    screen::run_app()
+}
+
+fn same_user(stream: &UnixStream) -> bool {
+    unsafe extern "C" {
+        fn getpeereid(fd: i32, uid: *mut u32, gid: *mut u32) -> i32;
+        fn getuid() -> u32;
+    }
+    let (mut uid, mut gid) = (u32::MAX, 0);
+    unsafe { getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0 && uid == getuid() }
+}
+
+fn client(mut stream: UnixStream) {
+    if !same_user(&stream) {
+        return;
+    }
+    while let Ok(Some((request, _))) = read_frame_bounded::<_, Value>(&mut stream, 0) {
+        let (reply, body) = answer(request);
+        if write_frame(&mut stream, &reply, &body).is_err() {
+            return;
+        }
+    }
+}
+
+fn answer(request: Value) -> (Value, Vec<u8>) {
+    let start = Instant::now();
+    let id = request["id"].as_u64().unwrap_or(0);
+    let took = || start.elapsed().as_millis() as u64;
+    // Two requests the shared format does not have.
+    if let Some(reply) = own_request(&request["op"]) {
+        let value = match reply {
+            Ok(result) => json!({"id": id, "ok": true, "elapsed_ms": took(), "result": result}),
+            Err(e) => json!({"id": id, "ok": false, "elapsed_ms": took(), "error": e}),
+        };
+        return (value, Vec::new());
+    }
+    let mut others = Vec::new();
+    let (mut reply, body) = match serde_json::from_value::<RequestEnvelope>(request) {
+        Err(e) => (ResponseEnvelope::err(id, took(), RpcError::new(ErrorCode::InvalidRequest, format!("bad request: {e}"))), Vec::new()),
+        Ok(request) => match run(&request.op, &mut others) {
+            Ok((payload, body)) => (ResponseEnvelope::ok(id, took(), payload), body),
+            Err(e) => (ResponseEnvelope::err(id, took(), e), Vec::new()),
+        },
+    };
+    reply.other_matches = others;
+    (serde_json::to_value(&reply).unwrap_or_else(|e| json!({"id": id, "ok": false, "error": {"code": "internal", "message": e.to_string()}})), body)
+}
+
+fn own_request(op: &Value) -> Option<Done<Value>> {
+    match op["method"].as_str()? {
+        "permissions" => {
+            let ask = op["request"].as_bool() == Some(true);
+            let accessibility = Ax::trusted(ask);
+            let recording = screen::can_record() || (ask && screen::request_recording());
+            Some(Ok(json!({"kind": "permissions", "accessibility": accessibility, "screen_recording": recording, "locked": screen::locked()})))
+        }
+        "menu" => Some((|| {
+            ready()?;
+            let path: Vec<String> = serde_json::from_value(op["path"].clone())
+                .map_err(|_| RpcError::new(ErrorCode::InvalidRequest, r#"menu needs "path": ["File", "New"]"#))?;
+            let window: Option<WindowSelector> = serde_json::from_value(op["window"].clone()).unwrap_or(None);
+            let mut engine = locked_engine();
+            let (hwnd, _) = engine.resolve(op["hwnd"].as_u64().unwrap_or(0), window.as_ref())?;
+            let detail = engine.menu(hwnd, &path)?;
+            Ok(json!({"kind": "act", "tier_used": "ax_menu", "refound": false, "detail": detail, "resolved_point": null}))
+        })()),
+        _ => None,
+    }
+}
+
+/// Refuse early, and say exactly what a person has to do.
+fn ready() -> Done<()> {
+    if screen::locked() {
+        return Err(RpcError::new(ErrorCode::Unsupported, "this Mac is locked, so apps cannot be read or driven")
+            .hint("ask the person to unlock it"));
+    }
+    if !Ax::trusted(false) {
+        return Err(RpcError::new(ErrorCode::Unauthorized, "MacHand has no Accessibility permission")
+            .hint("System Settings > Privacy & Security > Accessibility: turn on MacHand"));
+    }
+    Ok(())
+}
+
+fn run(op: &RequestOp, others: &mut Vec<WindowMatch>) -> Done<(ResponsePayload, Vec<u8>)> {
+    let plain = |payload| Ok((payload, Vec::new()));
+    match op {
+        RequestOp::Ping => plain(ResponsePayload::Pong {
+            protocol_version: PROTOCOL_VERSION,
+            daemon_version: env!("CARGO_PKG_VERSION").into(),
+            instance_nonce: String::new(),
+            pid: std::process::id(),
+            session_id: 0,
+            worker_pid: None,
+            dpi_aware: true,
+            uptime_ms: STARTED.get().map_or(0, |s| s.elapsed().as_millis() as u64),
+            integrity_level: None,
+        }),
+        RequestOp::Status => plain(ResponsePayload::Status {
+            pid: std::process::id(),
+            session_id: 0,
+            worker_pid: None,
+            worker_restarts: 0,
+            last_human_input_ms_ago: Some(input::since_person().as_millis() as u64),
+            degraded_capture_backends: if screen::can_record() { Vec::new() } else { vec!["screen_recording not granted".into()] },
+            wgc_border_control_supported: false,
+            integrity_level: None,
+        }),
+        RequestOp::Displays => {
+            let (virtual_desktop, displays) = screen::displays();
+            plain(ResponsePayload::Displays { virtual_desktop, displays })
+        }
+        RequestOp::Shutdown => Err(RpcError::new(ErrorCode::Unsupported, "launchd owns this daemon: use launchctl")),
+        RequestOp::FocusedRuntimeId => Err(RpcError::new(ErrorCode::InvalidRequest, "not a public request")),
+        _ => {
+            ready()?;
+            match op {
+                RequestOp::Windows { include_minimized } => {
+                    plain(ResponsePayload::Windows { windows: locked_engine().windows(*include_minimized) })
+                }
+                RequestOp::Capture(req) => {
+                    if !screen::can_record() {
+                        return Err(RpcError::new(ErrorCode::Unauthorized, "MacHand has no Screen Recording permission")
+                            .hint("System Settings > Privacy & Security > Screen & System Audio Recording: turn on MacHand"));
+                    }
+                    let mut engine = locked_engine();
+                    let hwnd = pick(&mut engine, req.hwnd.unwrap_or(0), req.window.as_ref(), others)?;
+                    engine.capture(&CaptureRequest { hwnd: Some(hwnd), ..req.clone() })
+                }
+                RequestOp::Batch(batch) => plain(run_batch(batch, others)?),
+                RequestOp::Observe(r) => plain(step(&BatchStep::Observe(r.clone()), 0, others)?),
+                RequestOp::Find(r) => plain(step(&BatchStep::Find(r.clone()), 0, others)?),
+                RequestOp::WaitChange(r) => plain(step(&BatchStep::Wait(r.clone()), 0, others)?),
+                RequestOp::Act(r) => {
+                    let mut engine = locked_engine();
+                    let hwnd = pick(&mut engine, r.hwnd, r.window.as_ref(), others)?;
+                    plain(engine.act(&ActRequest { hwnd, window: None, ..r.clone() })?)
+                }
+                _ => unreachable!("handled above"),
+            }
+        }
+    }
+}
+
+fn pick(engine: &mut Engine, hwnd: u64, window: Option<&WindowSelector>, others: &mut Vec<WindowMatch>) -> Done<u64> {
+    let (hwnd, more) = engine.resolve(hwnd, window)?;
+    others.extend(more);
+    Ok(hwnd)
+}
+
+/// Run one step. `default` is the window of steps that name none.
+fn step(step: &BatchStep, default: u64, others: &mut Vec<WindowMatch>) -> Done<ResponsePayload> {
+    let mut window = |hwnd: u64, selector: Option<&WindowSelector>| {
+        let hwnd = if hwnd == 0 && selector.is_none() { default } else { hwnd };
+        pick(&mut locked_engine(), hwnd, selector, others)
+    };
+    match step {
+        BatchStep::Observe(r) => {
+            let hwnd = window(r.hwnd, r.window.as_ref())?;
+            locked_engine().observe(&ObserveRequest { hwnd, window: None, ..r.clone() })
+        }
+        BatchStep::Find(r) => {
+            let hwnd = window(r.hwnd, r.window.as_ref())?;
+            locked_engine().find(&FindRequest { hwnd, window: None, ..r.clone() })
+        }
+        BatchStep::Wait(r) => {
+            let hwnd = window(r.hwnd, r.window.as_ref())?;
+            wait_change(engine(), &WaitChangeRequest { hwnd, window: None, ..r.clone() })
+        }
+        BatchStep::FocusWindow(r) => {
+            let hwnd = window(r.hwnd, r.window.as_ref())?;
+            locked_engine().focus_window(hwnd)
+        }
+        BatchStep::Launch(r) => launch(engine(), r),
+        BatchStep::Act(a) => {
+            let hwnd = window(a.hwnd, a.window.as_ref())?;
+            let done = locked_engine().act(&ActRequest {
+                hwnd,
+                window: None,
+                target: a.target.clone(),
+                kind: a.kind.clone(),
+                foreground_fallback: a.foreground_fallback,
+                refind_stale_tokens: false,
+                human_pause_ms: 0,
+            });
+            std::thread::sleep(Duration::from_millis(a.delay_after_ms.min(2_000)));
+            done
+        }
+    }
+}
+
+fn run_batch(batch: &BatchRequest, others: &mut Vec<WindowMatch>) -> Done<ResponsePayload> {
+    if batch.steps.is_empty() || batch.steps.len() > 64 {
+        return Err(RpcError::new(ErrorCode::InvalidRequest, "batch requires 1..=64 steps"));
+    }
+    let named = batch.hwnd != 0 || batch.window.is_some();
+    let mut default = if named { pick(&mut locked_engine(), batch.hwnd, batch.window.as_ref(), others)? } else { 0 };
+    let mut results = Vec::with_capacity(batch.steps.len());
+    let mut failed_step = None;
+    for (index, s) in batch.steps.iter().enumerate() {
+        // A launch that fails must not leave later steps aimed at an earlier window.
+        if !named && matches!(s, BatchStep::Launch(_)) {
+            default = 0;
+        }
+        let done = step(s, default, others);
+        if let (false, Ok(ResponsePayload::Launch { new_window: true, hwnd: Some(hwnd), .. } | ResponsePayload::FocusWindow { hwnd, .. })) =
+            (named, &done)
+        {
+            default = *hwnd;
+        }
+        let unmet = matches!(done, Ok(ResponsePayload::WaitChange { satisfied: false, .. }));
+        let (result, error) = match done {
+            Ok(payload) => (Some(payload), unmet.then(|| RpcError::new(ErrorCode::Timeout, "the condition was not met in time"))),
+            Err(e) => (None, Some(e)),
+        };
+        let ok = error.is_none();
+        results.push(BatchStepResult { index, kind: s.tag().into(), ok, result, error });
+        if !ok {
+            failed_step.get_or_insert(index);
+            if batch.stop_on_error {
+                break;
+            }
+        }
+    }
+    let completed = results.iter().filter(|r| r.ok).count();
+    Ok(ResponsePayload::Batch { completed, total: batch.steps.len(), failed_step, steps: results, final_diff: None })
+}

@@ -1,0 +1,319 @@
+//! Windows, displays, running apps and window images.
+
+use super::cf::{CFTypeRef, Cf};
+use block2::RcBlock;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyClass, AnyObject};
+use objc2::{Encode, Encoding, class, msg_send};
+use std::ffi::c_void;
+use std::sync::mpsc;
+use std::time::Duration;
+use winhand_proto::geometry::{DisplayInfo, Rect, VirtualDesktop};
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGPair {
+    a: f64,
+    b: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGRect {
+    origin: CGPair,
+    size: CGPair,
+}
+
+// SAFETY: the same layout as CGRect in CoreGraphics.
+unsafe impl Encode for CGRect {
+    const ENCODING: Encoding = Encoding::Struct(
+        "CGRect",
+        &[
+            Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]),
+            Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]),
+        ],
+    );
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGWindowListCopyWindowInfo(options: u32, relative_to: u32) -> CFTypeRef;
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGGetActiveDisplayList(max: u32, out: *mut u32, count: *mut u32) -> i32;
+    fn CGDisplayBounds(id: u32) -> CGRect;
+    fn CGMainDisplayID() -> u32;
+    fn CGSessionCopyCurrentDictionary() -> CFTypeRef;
+    fn CGImageGetWidth(image: CFTypeRef) -> usize;
+    fn CGImageGetHeight(image: CFTypeRef) -> usize;
+    fn CGColorSpaceCreateDeviceRGB() -> CFTypeRef;
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits: usize,
+        row: usize,
+        space: CFTypeRef,
+        info: u32,
+    ) -> CFTypeRef;
+    fn CGContextDrawImage(context: CFTypeRef, rect: CGRect, image: CFTypeRef);
+}
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+#[link(name = "ScreenCaptureKit", kind = "framework")]
+unsafe extern "C" {}
+
+/// One window as the window server lists it.
+#[derive(Debug, Clone)]
+pub struct Win {
+    pub id: u32,
+    pub pid: i32,
+    pub app: String,
+    pub title: String,
+    pub rect: Rect,
+    pub layer: i64,
+    pub on_screen: bool,
+}
+
+/// Windows from front to back; with `all`, also hidden, minimized and other-Space ones.
+pub fn windows(all: bool) -> Vec<Win> {
+    let options = u32::from(!all) | 16;
+    let Some(list) = (unsafe { Cf::owned(CGWindowListCopyWindowInfo(options, 0)) }) else {
+        return Vec::new();
+    };
+    list.as_array()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|w| {
+            let num = |key: &str| w.get(key).and_then(|v| v.as_i64());
+            let bounds = w.get("kCGWindowBounds")?;
+            let side = |key: &str| bounds.get(key).and_then(|v| v.as_f64()).map(|v| v.round() as i32);
+            if w.get("kCGWindowAlpha").and_then(|v| v.as_f64()) == Some(0.0) {
+                return None;
+            }
+            Some(Win {
+                id: u32::try_from(num("kCGWindowNumber")?).ok()?,
+                pid: i32::try_from(num("kCGWindowOwnerPID")?).ok()?,
+                app: w.get("kCGWindowOwnerName").and_then(|v| v.as_string()).unwrap_or_default(),
+                title: w.get("kCGWindowName").and_then(|v| v.as_string()).unwrap_or_default(),
+                rect: Rect::new(side("X")?, side("Y")?, side("Width")?, side("Height")?),
+                layer: num("kCGWindowLayer").unwrap_or(0),
+                on_screen: w.get("kCGWindowIsOnscreen").and_then(|v| v.as_bool()) == Some(true),
+            })
+        })
+        .collect()
+}
+
+pub fn window(id: u32) -> Option<Win> {
+    windows(true).into_iter().find(|w| w.id == id)
+}
+
+pub fn can_record() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+pub fn request_recording() -> bool {
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
+pub fn locked() -> bool {
+    let Some(session) = (unsafe { Cf::owned(CGSessionCopyCurrentDictionary()) }) else {
+        return true;
+    };
+    session.get("CGSSessionScreenIsLocked").and_then(|v| v.as_bool()) == Some(true)
+}
+
+pub fn displays() -> (VirtualDesktop, Vec<DisplayInfo>) {
+    let (mut ids, mut count) = ([0u32; 16], 0u32);
+    unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut count) };
+    let main = unsafe { CGMainDisplayID() };
+    let list: Vec<DisplayInfo> = ids[..count as usize]
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| {
+            let b = unsafe { CGDisplayBounds(id) };
+            let bounds =
+                Rect::new(b.origin.a as i32, b.origin.b as i32, b.size.a as i32, b.size.b as i32);
+            DisplayInfo {
+                index: i as u32,
+                device_name: format!("display {id}"),
+                is_primary: id == main,
+                bounds,
+                work_area: bounds,
+                dpi_x: 72,
+                dpi_y: 72,
+                // Every coordinate this daemon takes or gives is in points.
+                scale: 1.0,
+                orientation_deg: 0,
+            }
+        })
+        .collect();
+    let left = list.iter().map(|d| d.bounds.x).min().unwrap_or(0);
+    let top = list.iter().map(|d| d.bounds.y).min().unwrap_or(0);
+    let right = list.iter().map(|d| d.bounds.right()).max().unwrap_or(0);
+    let bottom = list.iter().map(|d| d.bounds.bottom()).max().unwrap_or(0);
+    (VirtualDesktop::new(left, top, right - left, bottom - top), list)
+}
+
+fn workspace() -> Retained<AnyObject> {
+    unsafe { msg_send![class!(NSWorkspace), sharedWorkspace] }
+}
+
+/// The app the person is using.
+pub fn front_pid() -> Option<i32> {
+    autoreleasepool(|_| {
+        let app: Option<Retained<AnyObject>> = unsafe { msg_send![&*workspace(), frontmostApplication] };
+        app.map(|a| unsafe { msg_send![&*a, processIdentifier] })
+    })
+}
+
+/// Bring an app to the front.
+pub fn activate(pid: i32) -> bool {
+    autoreleasepool(|_| {
+        let app: Option<Retained<AnyObject>> = unsafe {
+            msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid]
+        };
+        // NSApplicationActivateIgnoringOtherApps
+        app.is_some_and(|a| unsafe { msg_send![&*a, activateWithOptions: 2usize] })
+    })
+}
+
+/// Running apps without a Dock icon: the ones that may live in the menu bar only.
+pub fn accessory_apps() -> Vec<(i32, String)> {
+    autoreleasepool(|_| {
+        let apps: Retained<AnyObject> = unsafe { msg_send![&*workspace(), runningApplications] };
+        let n: usize = unsafe { msg_send![&*apps, count] };
+        (0..n)
+            .filter_map(|i| {
+                let app: Retained<AnyObject> = unsafe { msg_send![&*apps, objectAtIndex: i] };
+                let policy: isize = unsafe { msg_send![&*app, activationPolicy] };
+                let name: Option<Retained<AnyObject>> = unsafe { msg_send![&*app, localizedName] };
+                let pid: i32 = unsafe { msg_send![&*app, processIdentifier] };
+                let name = unsafe { Cf::borrowed(Retained::as_ptr(&name?).cast()) }?.as_string()?;
+                (policy == 1).then_some((pid, name))
+            })
+            .collect()
+    })
+}
+
+/// A window image as tightly packed RGBA rows.
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Longest image side; larger windows are scaled down by the system while capturing.
+const MAX_SIDE: f64 = 2560.0;
+const CAPTURE_WAIT: Duration = Duration::from_secs(4);
+
+fn error_text(error: *mut AnyObject) -> String {
+    if error.is_null() {
+        return "no image was returned".into();
+    }
+    let text: Option<Retained<AnyObject>> = unsafe { msg_send![error, localizedDescription] };
+    text.and_then(|t| unsafe { Cf::borrowed(Retained::as_ptr(&t).cast()) })
+        .and_then(|t| t.as_string())
+        .unwrap_or_else(|| "unknown error".into())
+}
+
+/// Capture one window through ScreenCaptureKit, whatever covers it.
+pub fn capture(id: u32) -> Result<Image, String> {
+    struct Shared(Retained<AnyObject>);
+    // SAFETY: ScreenCaptureKit content objects are immutable once delivered.
+    unsafe impl Send for Shared {}
+
+    let (tx, rx) = mpsc::channel::<Result<Shared, String>>();
+    let got_content = RcBlock::new(move |content: *mut AnyObject, error: *mut AnyObject| {
+        let content = unsafe { Retained::retain(content) };
+        let _ = tx.send(content.map(Shared).ok_or_else(|| error_text(error)));
+    });
+    unsafe {
+        let _: () = msg_send![
+            class!(SCShareableContent),
+            getShareableContentExcludingDesktopWindows: false,
+            onScreenWindowsOnly: false,
+            completionHandler: &*got_content
+        ];
+    }
+    let content = rx.recv_timeout(CAPTURE_WAIT).map_err(|_| "listing windows for capture timed out")??;
+    let content = content.0;
+
+    let (tx, rx) = mpsc::channel::<Result<Cf, String>>();
+    let got_image = RcBlock::new(move |image: *mut c_void, error: *mut AnyObject| {
+        let image = unsafe { Cf::borrowed(image.cast_const()) };
+        let _ = tx.send(image.ok_or_else(|| error_text(error)));
+    });
+    autoreleasepool(|_| -> Result<(), String> {
+        let windows: Retained<AnyObject> = unsafe { msg_send![&*content, windows] };
+        let n: usize = unsafe { msg_send![&*windows, count] };
+        let window = (0..n)
+            .map(|i| -> Retained<AnyObject> { unsafe { msg_send![&*windows, objectAtIndex: i] } })
+            .find(|w| {
+                let wid: u32 = unsafe { msg_send![&**w, windowID] };
+                wid == id
+            })
+            .ok_or("the window cannot be captured (it may be minimized or closed)")?;
+        unsafe {
+            let raw: *mut AnyObject = msg_send![class!(SCContentFilter), alloc];
+            let raw: *mut AnyObject = msg_send![raw, initWithDesktopIndependentWindow: &*window];
+            let filter = Retained::from_raw(raw).ok_or("no capture filter for the window")?;
+            let rect: CGRect = msg_send![&*filter, contentRect];
+            let scale: f32 = msg_send![&*filter, pointPixelScale];
+            let (w, h) = (rect.size.a * f64::from(scale), rect.size.b * f64::from(scale));
+            if w < 1.0 || h < 1.0 {
+                return Err("the window has no size".into());
+            }
+            let fit = (MAX_SIDE / w.max(h)).min(1.0);
+            let raw: *mut AnyObject = msg_send![class!(SCStreamConfiguration), new];
+            let config = Retained::from_raw(raw).ok_or("no capture configuration")?;
+            let _: () = msg_send![&*config, setWidth: (w * fit).round() as usize];
+            let _: () = msg_send![&*config, setHeight: (h * fit).round() as usize];
+            let _: () = msg_send![&*config, setShowsCursor: false];
+            let _: () = msg_send![&*config, setIgnoreShadowsSingleWindow: true];
+            let _: () = msg_send![
+                AnyClass::get(c"SCScreenshotManager").ok_or("screenshots need macOS 14")?,
+                captureImageWithFilter: &*filter,
+                configuration: &*config,
+                completionHandler: &*got_image
+            ];
+        }
+        Ok(())
+    })?;
+    let image = rx.recv_timeout(CAPTURE_WAIT).map_err(|_| "the capture timed out")??;
+    rgba(&image)
+}
+
+fn rgba(image: &Cf) -> Result<Image, String> {
+    let (width, height) = unsafe { (CGImageGetWidth(image.raw()), CGImageGetHeight(image.raw())) };
+    let mut data = vec![0u8; width * height * 4];
+    let space = unsafe { Cf::owned(CGColorSpaceCreateDeviceRGB()) }.ok_or("no colour space")?;
+    // kCGImageAlphaNoneSkipLast with big-endian words: bytes in R, G, B, x order.
+    let context = unsafe {
+        Cf::owned(CGBitmapContextCreate(
+            data.as_mut_ptr().cast(),
+            width,
+            height,
+            8,
+            width * 4,
+            space.raw(),
+            5 | (4 << 12),
+        ))
+    }
+    .ok_or("no bitmap for the image")?;
+    let all = CGRect { origin: CGPair::default(), size: CGPair { a: width as f64, b: height as f64 } };
+    unsafe { CGContextDrawImage(context.raw(), all, image.raw()) };
+    drop(context);
+    Ok(Image { width: width as u32, height: height as u32, rgba: data })
+}
+
+/// Run the app's main loop: without it the system never tells this process which app is in front.
+pub fn run_app() -> ! {
+    unsafe {
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        // NSApplicationActivationPolicyAccessory: no Dock icon, never in front.
+        let _: bool = msg_send![&*app, setActivationPolicy: 1isize];
+        let _: () = msg_send![&*app, run];
+    }
+    std::process::exit(0)
+}

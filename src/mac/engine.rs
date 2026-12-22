@@ -1,0 +1,1382 @@
+//! Reads windows into listings and acts on their controls through accessibility, in the background.
+
+use super::ax::{Ax, AxFailure, CGPoint, Fields, Watcher};
+use super::cf::Cf;
+use super::{input, screen};
+use crate::keys;
+use crate::roles::{Press, common_role, opens_menu, press_of};
+use std::collections::{HashSet, VecDeque};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use winhand_proto::bad_uia::{AccessibilityStrategy, WindowToolkit};
+use winhand_proto::geometry::{Point, Rect};
+use winhand_proto::protocol::*;
+use winhand_proto::select::{name_candidates, resolve_window};
+use winhand_proto::tree::*;
+
+/// Set in a window number that stands for an app's menu bar item instead of a window.
+const MENU_BAR: u64 = 1 << 32;
+/// How long a press waits for its app. A handler that opens a menu or dialog often never returns.
+const PRESS_WAIT: Duration = Duration::from_millis(1_500);
+/// How long a page that was never read before may take to build its accessibility tree.
+const PAGE_WAIT: Duration = Duration::from_millis(3_000);
+/// Browsers that build web accessibility only after `AXEnhancedUserInterface` is set.
+const BROWSERS: [&str; 9] = [
+    "Google Chrome", "Chromium", "Brave Browser", "Microsoft Edge", "Arc", "Vivaldi", "Opera",
+    "Helium", "Google Chrome Canary",
+];
+
+type Done<T> = Result<T, RpcError>;
+
+fn fail<T>(code: ErrorCode, message: impl Into<String>) -> Done<T> {
+    Err(RpcError::new(code, message))
+}
+
+fn read_error(e: AxFailure) -> RpcError {
+    match e {
+        AxFailure::NoAnswer => RpcError::new(ErrorCode::ProviderHung, "the app is not answering accessibility")
+            .hint("it may be busy or have a menu open: capture the window, or press esc in it"),
+        AxFailure::Gone => RpcError::new(ErrorCode::NotFound, "the window closed while it was read"),
+        other => RpcError::new(ErrorCode::Internal, other.to_string()),
+    }
+}
+
+/// A window (or menu bar item) and the elements that lead into it.
+struct Target {
+    hwnd: u64,
+    pid: i32,
+    app: Ax,
+    root: Ax,
+    name: String,
+    title: String,
+    rect: Rect,
+}
+
+impl Target {
+    fn window(&self) -> Option<u32> {
+        u32::try_from(self.hwnd).ok()
+    }
+
+    fn spot(&self, at: Point) -> Done<input::Spot> {
+        let window = self.window().ok_or_else(|| {
+            RpcError::new(ErrorCode::Unsupported, "a menu bar item takes presses, not clicks at a point")
+        })?;
+        Ok(input::Spot {
+            pid: self.pid,
+            window,
+            screen: CGPoint { x: f64::from(at.x), y: f64::from(at.y) },
+            inside: CGPoint { x: f64::from(at.x - self.rect.x), y: f64::from(at.y - self.rect.y) },
+        })
+    }
+}
+
+/// What appeared or came forward while a control was pressed.
+struct Watch {
+    pid: i32,
+    before: HashSet<u32>,
+    front: Option<i32>,
+}
+
+impl Watch {
+    fn new(pid: i32) -> Self {
+        Self {
+            pid,
+            before: screen::windows(false).iter().map(|w| w.id).collect(),
+            front: screen::front_pid(),
+        }
+    }
+
+    fn opened(&self) -> Option<String> {
+        let new = screen::windows(false)
+            .into_iter()
+            .find(|w| w.pid == self.pid && !self.before.contains(&w.id) && w.rect.width > 20)?;
+        // Menus are drawn in the pop-up layers.
+        Some(if new.layer >= 101 {
+            "opened a menu".into()
+        } else {
+            format!("opened {:?} hwnd {}", new.title, new.id)
+        })
+    }
+
+    /// Everything worth adding to a receipt. The person's app goes back in front.
+    fn report(&self, wait: Duration) -> String {
+        let until = Instant::now() + wait;
+        let mut opened = self.opened();
+        while opened.is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+            opened = self.opened();
+        }
+        let mut text = opened.map_or(String::new(), |o| format!("; {o}"));
+        if let Some(front) = self.front
+            && front != self.pid
+            && screen::front_pid() == Some(self.pid)
+        {
+            text.push_str(if screen::activate(front) {
+                "; the app came to the front by itself, and the person's app was put back"
+            } else {
+                "; the app came to the front by itself"
+            });
+        }
+        text
+    }
+}
+
+/// A live element and the name it had by itself when it was listed.
+struct Listed {
+    el: Ax,
+    own_name: String,
+}
+
+pub struct Engine {
+    ledger: ElementLedger,
+    /// The live elements of recent listings, by window and epoch.
+    elements: VecDeque<(u64, u32, Vec<Listed>)>,
+    /// Apps whose web accessibility was switched on.
+    web: HashSet<i32>,
+    menu_apps: Option<(Instant, Vec<(i32, String)>)>,
+}
+
+/// Everything a name can refer to, including controls scrolled out of view.
+fn whole(hwnd: u64) -> ObserveRequest {
+    ObserveRequest { max_nodes: 5_000, include_offscreen: true, ..ObserveRequest::for_hwnd(hwnd) }
+}
+
+impl Engine {
+    pub fn new() -> Self {
+        Self { ledger: ElementLedger::new(8), elements: VecDeque::new(), web: HashSet::new(), menu_apps: None }
+    }
+
+    // ── windows ─────────────────────────────────────────────────────────────────────────────
+
+    pub fn windows(&mut self, include_minimized: bool) -> Vec<WindowInfo> {
+        let front = screen::front_pid();
+        let mut front_seen = false;
+        let own = std::process::id() as i32;
+        let info = |id: u64, pid: i32, app: String, title: String, rect: Rect, min: bool, fg: bool| WindowInfo {
+            hwnd: id,
+            pid: pid as u32,
+            class_name: String::new(),
+            title,
+            rect,
+            visible_rect: rect,
+            is_minimized: min,
+            is_foreground: fg,
+            is_hung: false,
+            strategy: AccessibilityStrategy::NativeUia,
+            toolkit: if BROWSERS.contains(&app.as_str()) { WindowToolkit::Chromium } else { WindowToolkit::Win32 },
+            process_name: app,
+        };
+        let normal = |w: &screen::Win| {
+            (0..=8).contains(&w.layer) && w.rect.width >= 40 && w.rect.height >= 40 && w.pid != own
+        };
+        let mut out = Vec::new();
+        // Without Screen Recording the window list has no titles; accessibility still knows them.
+        let titled = screen::can_record();
+        for mut w in screen::windows(false).into_iter().filter(normal) {
+            if !titled && w.title.is_empty() {
+                let windows = Ax::app(w.pid).elements("AXWindows").unwrap_or_default();
+                let window = windows.iter().find(|a| a.window_id() == Some(w.id));
+                w.title = window.and_then(|a| a.text("AXTitle")).unwrap_or_default();
+            }
+            let fg = !front_seen && Some(w.pid) == front;
+            front_seen |= fg;
+            out.push(info(u64::from(w.id), w.pid, w.app, w.title, w.rect, false, fg));
+        }
+        if include_minimized {
+            let hidden = screen::windows(true)
+                .into_iter()
+                .filter(|w| normal(w) && !w.on_screen && w.layer == 0 && !w.title.is_empty());
+            out.extend(hidden.map(|w| info(u64::from(w.id), w.pid, w.app, w.title, w.rect, true, false)));
+        }
+        for (pid, name) in self.menu_apps() {
+            let title = format!("{name} (menu bar)");
+            out.push(info(MENU_BAR | pid as u64, pid, name, title, Rect::default(), false, false));
+        }
+        out
+    }
+
+    /// Apps with a menu bar item. Asking every app takes a moment, so the answer is kept briefly.
+    fn menu_apps(&mut self) -> Vec<(i32, String)> {
+        if let Some((at, apps)) = &self.menu_apps
+            && at.elapsed() < Duration::from_secs(30)
+        {
+            return apps.clone();
+        }
+        let asked: Vec<_> = screen::accessory_apps()
+            .into_iter()
+            .map(|(pid, name)| {
+                std::thread::spawn(move || {
+                    let app = Ax::app(pid);
+                    app.set_timeout(Duration::from_millis(200));
+                    let has = app.element("AXExtrasMenuBar").is_some_and(|bar| {
+                        bar.elements("AXChildren").is_ok_and(|items| !items.is_empty())
+                    });
+                    has.then_some((pid, name))
+                })
+            })
+            .collect();
+        let apps: Vec<_> = asked.into_iter().filter_map(|t| t.join().ok().flatten()).collect();
+        self.menu_apps = Some((Instant::now(), apps.clone()));
+        apps
+    }
+
+    /// The window a request names, and the other windows its selector also matched.
+    pub fn resolve(&mut self, hwnd: u64, window: Option<&WindowSelector>) -> Done<(u64, Vec<WindowMatch>)> {
+        if hwnd != 0 {
+            return Ok((hwnd, Vec::new()));
+        }
+        let Some(selector) = window else {
+            return Err(RpcError::new(ErrorCode::InvalidRequest, "the request names no window: pass hwnd or window")
+                .hint(r#"add "window": {"title": "..."} or {"process": "App Name"}"#));
+        };
+        let windows = self.windows(true);
+        let (pick, others) = resolve_window(&windows, selector)?;
+        Ok((pick.hwnd, others))
+    }
+
+    fn target(&self, hwnd: u64) -> Done<Target> {
+        if hwnd & MENU_BAR != 0 {
+            let pid = (hwnd & !MENU_BAR) as i32;
+            let app = Ax::app(pid);
+            let name = app.text("AXTitle").unwrap_or_default();
+            if app.attr("AXRole").is_err() {
+                return fail(ErrorCode::NotFound, "that app is no longer running");
+            }
+            let title = format!("{name} (menu bar)");
+            return Ok(Target { hwnd, pid, root: app.clone(), app, name, title, rect: Rect::default() });
+        }
+        let win = u32::try_from(hwnd)
+            .ok()
+            .and_then(screen::window)
+            .ok_or_else(|| RpcError::new(ErrorCode::NotFound, format!("no window has hwnd {hwnd}")).hint("list windows again"))?;
+        let app = Ax::app(win.pid);
+        let listed = app.elements("AXWindows").map_err(read_error)?;
+        let focused = ["AXFocusedWindow", "AXMainWindow"].into_iter().filter_map(|a| app.element(a));
+        let root = listed.into_iter().chain(focused).find(|w| w.window_id() == Some(win.id));
+        let Some(root) = root else {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                format!("{} does not show this window to accessibility", win.app),
+            )
+            .hint("it may be on another Space or belong to another window; focus_window brings it forward"));
+        };
+        let title = root.text("AXTitle").filter(|t| !t.is_empty()).unwrap_or(win.title);
+        Ok(Target { hwnd, pid: win.pid, app, root, name: win.app, title, rect: win.rect })
+    }
+
+    // ── reading ─────────────────────────────────────────────────────────────────────────────
+
+    /// Ask a web-based app to build its accessibility tree. Returns whether it is such an app.
+    fn enable_web(&mut self, t: &Target) -> bool {
+        if self.web.contains(&t.pid) {
+            return true;
+        }
+        let name = if t.app.settable("AXManualAccessibility") {
+            "AXManualAccessibility"
+        } else if BROWSERS.contains(&t.name.as_str()) {
+            "AXEnhancedUserInterface"
+        } else {
+            return false;
+        };
+        let _ = t.app.set(name, &Cf::bool(true));
+        self.web.insert(t.pid)
+    }
+
+    fn walk(&self, t: &Target, scope: ObserveScope) -> Done<(Vec<UiNode>, Vec<Listed>, bool)> {
+        let mut nodes: Vec<UiNode> = Vec::new();
+        let mut elements = Vec::new();
+        let mut truncated = false;
+        let mut probes = 200;
+        let keyboard = t.app.element("AXFocusedUIElement");
+        // The last field says the element is an item of a list, which some apps call a plain group.
+        let mut stack = vec![(t.root.clone(), 0u16, t.rect, false)];
+        while let Some((el, depth, clip, listed)) = stack.pop() {
+            if nodes.len() >= scope.max_nodes {
+                truncated = true;
+                break;
+            }
+            let fields = match el.fields() {
+                Ok(fields) => fields,
+                Err(AxFailure::Gone) if depth > 0 => continue,
+                Err(e) if depth == 0 => return Err(read_error(e)),
+                Err(_) => {
+                    truncated = true;
+                    continue;
+                }
+            };
+            let rect = fields.rect.unwrap_or_default();
+            let offscreen = depth > 0 && !clip.is_empty() && !rect.is_empty() && !overlaps(clip, rect);
+            if offscreen && !scope.include_offscreen {
+                continue;
+            }
+            let children = if depth == 0 && t.hwnd & MENU_BAR != 0 {
+                // An app stands for its menu bar item: its own menu bar and windows are elsewhere.
+                ["AXExtrasMenuBar"].into_iter().filter_map(|a| t.app.element(a)).collect()
+            } else if matches!(fields.role.as_str(), "AXTable" | "AXOutline") && !scope.include_offscreen {
+                fields.visible_rows.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| fields.children.clone())
+            } else {
+                fields.children.clone()
+            };
+            // Columns repeat the cells their rows already hold.
+            if fields.role == "AXColumn" {
+                continue;
+            }
+            let is_document = fields.role == "AXWebArea";
+            let is_list = matches!(fields.role.as_str(), "AXList" | "AXGrid");
+            let clip = if matches!(fields.role.as_str(), "AXScrollArea" | "AXWebArea") && !rect.is_empty() {
+                intersect(clip, rect)
+            } else {
+                clip
+            };
+            let mut node = node_of(&el, fields, nodes.len(), depth, offscreen, children.is_empty(), &mut probes);
+            node.focused = keyboard.as_ref() == Some(&el);
+            if listed && matches!(node.role.as_str(), "Group" | "Cell" | "Custom" | "Image") {
+                node.role = "ListItem".into();
+                node.actions = vec!["select".into()];
+            }
+            elements.push(Listed { el, own_name: node.name.clone() });
+            nodes.push(node);
+            if depth >= scope.max_depth || (is_document && !scope.traverse_document) {
+                truncated |= !children.is_empty();
+                continue;
+            }
+            stack.extend(children.into_iter().rev().map(|c| (c, depth + 1, clip, is_list)));
+        }
+        name_rows(&mut nodes);
+        Ok((nodes, elements, truncated))
+    }
+
+    pub fn observe(&mut self, req: &ObserveRequest) -> Done<ResponsePayload> {
+        let t = self.target(req.hwnd)?;
+        let scope = ObserveScope {
+            max_nodes: req.max_nodes.clamp(1, 5_000),
+            max_depth: req.max_depth.min(64),
+            include_offscreen: req.include_offscreen,
+            traverse_document: req.traverse_document,
+        };
+        let web = self.enable_web(&t);
+        let mut walked = self.walk(&t, scope)?;
+        if web && scope.traverse_document && self.ledger.latest(req.hwnd).is_none() {
+            let until = Instant::now() + PAGE_WAIT;
+            while !walked.2 && is_unbuilt_page(&walked.0, true) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(150));
+                walked = self.walk(&t, scope)?;
+            }
+        }
+        let (nodes, elements, truncated) = walked;
+        let total_nodes = nodes.len();
+        let (snap, prev) =
+            self.ledger.publish(req.hwnd, t.pid as u32, t.title.clone(), truncated, scope, nodes);
+        self.elements.push_back((req.hwnd, snap.epoch, elements));
+        while self.elements.len() > 24 {
+            self.elements.pop_front();
+        }
+        let payload = |diff: Option<TreeDiff>, nodes: Vec<AnnotatedNode>, compact_text: String| {
+            ResponsePayload::Observe {
+                hwnd: req.hwnd,
+                epoch: snap.epoch,
+                title: t.title.clone(),
+                truncated,
+                total_nodes,
+                strategy: AccessibilityStrategy::NativeUia,
+                diff,
+                nodes,
+                compact_text,
+            }
+        };
+        if req.diff
+            && let Some(prev) = prev
+        {
+            let diff = diff_snapshots(&prev, &snap, req.context);
+            let text = if diff.unchanged {
+                format!("unchanged ({total_nodes} nodes)\n")
+            } else {
+                format!(
+                    "+{} ~{} -{}\n{}",
+                    diff.added_indices.len(),
+                    diff.changed_indices.len(),
+                    diff.removed_ranges.join(","),
+                    render_compact_nodes(&diff.nodes)
+                )
+            };
+            return Ok(payload(Some(diff), Vec::new(), text));
+        }
+        let listed: Vec<AnnotatedNode> = if req.filter.is_some() || req.role.is_some() {
+            project_context(&snap, req.filter.as_deref(), req.role.as_deref(), req.context)
+        } else {
+            snap.nodes
+                .iter()
+                .map(|n| AnnotatedNode {
+                    token: SnapshotToken::new(snap.epoch, n.index).format(),
+                    mark: "node".into(),
+                    node: n.clone(),
+                })
+                .collect()
+        };
+        let text = render_compact_nodes(&listed);
+        Ok(payload(None, listed, text))
+    }
+
+    pub fn find(&mut self, req: &FindRequest) -> Done<ResponsePayload> {
+        self.observe(&whole(req.hwnd))?;
+        let snap = self.ledger.latest(req.hwnd).expect("just published");
+        let role = req.role.as_deref().map(norm_role);
+        let name = req.name.as_deref().map(str::to_lowercase);
+        let matches = snap
+            .nodes
+            .iter()
+            .filter(|n| {
+                role.as_ref().is_none_or(|r| norm_role(&n.role) == *r)
+                    && req.automation_id.as_ref().is_none_or(|a| n.automation_id.as_ref() == Some(a))
+                    && name.as_ref().is_none_or(|want| {
+                        let have = n.name.to_lowercase();
+                        if req.exact { have == *want } else { have.contains(want) }
+                    })
+            })
+            .take(req.limit.clamp(1, 200))
+            .cloned()
+            .collect();
+        Ok(ResponsePayload::Find { hwnd: req.hwnd, epoch: snap.epoch, matches })
+    }
+
+    // ── finding the control an act names ────────────────────────────────────────────────────
+
+    /// The live element of a listed node, unless it now shows another control.
+    fn live(&self, hwnd: u64, epoch: u32, node: &UiNode) -> Done<Ax> {
+        let stale = || {
+            RpcError::new(ErrorCode::StaleToken, "that control changed or is gone; nothing was done")
+                .retryable(true)
+                .hint("observe the window again")
+        };
+        let listed = self.elements.iter().find(|(h, e, _)| *h == hwnd && *e == epoch);
+        let Listed { el, own_name } = listed.and_then(|(_, _, all)| all.get(node.index)).ok_or_else(stale)?;
+        let fields = el.fields().map_err(|e| match e {
+            AxFailure::NoAnswer => read_error(e),
+            _ => stale(),
+        })?;
+        let mut probes = 0;
+        let now = node_of(el, fields, node.index, node.depth, false, false, &mut probes);
+        // Rows are reused while scrolling: the same element can show another item.
+        if (now.role != node.role && node.role != "ListItem") || (now.name != *own_name && node.role != "Edit") {
+            return Err(stale());
+        }
+        Ok(el.clone())
+    }
+
+    fn locate(&mut self, hwnd: u64, target: &ElementTarget) -> Done<(Ax, UiNode)> {
+        match target {
+            ElementTarget::Token { token, .. } => {
+                let parsed = SnapshotToken::parse(token).ok_or_else(|| {
+                    RpcError::new(ErrorCode::InvalidRequest, format!("invalid element token: {token}"))
+                })?;
+                let node = self.ledger.resolve(hwnd, parsed).cloned().map_err(|_| {
+                    RpcError::new(ErrorCode::StaleToken, format!("element token {token} is too old for this window"))
+                        .retryable(true)
+                        .hint("observe the window again")
+                })?;
+                Ok((self.live(hwnd, parsed.epoch, &node)?, node))
+            }
+            ElementTarget::Locator { .. } => {
+                // The latest listing may be old, partial or limited to what is on screen: when it
+                // has no such control, or the control changed since, read the whole window once.
+                if self.ledger.latest(hwnd).is_some()
+                    && let Ok(found) = self.locate_listed(hwnd, target)
+                {
+                    return Ok(found);
+                }
+                self.observe(&whole(hwnd))?;
+                self.locate_listed(hwnd, target)
+            }
+            _ => fail(ErrorCode::InvalidRequest, "this action needs a control: an element token or a label"),
+        }
+    }
+
+    fn locate_listed(&self, hwnd: u64, target: &ElementTarget) -> Done<(Ax, UiNode)> {
+        let ElementTarget::Locator { automation_id, role, name } = target else {
+            return fail(ErrorCode::InvalidRequest, "not a locator");
+        };
+        if automation_id.is_none() && role.is_none() && name.is_none() {
+            return fail(ErrorCode::InvalidRequest, "a locator needs automation_id, role or name");
+        }
+        let snap = self.ledger.latest(hwnd).ok_or_else(|| RpcError::new(ErrorCode::NotFound, "not observed yet"))?;
+        let pick = |same: &dyn Fn(&str, &str) -> bool| -> Vec<&UiNode> {
+            snap.nodes
+                .iter()
+                .filter(|n| {
+                    automation_id.as_deref().is_none_or(|a| n.automation_id.as_deref() == Some(a))
+                        && role.as_deref().is_none_or(|r| norm_role(&n.role) == norm_role(r))
+                        && name.as_deref().is_none_or(|want| same(&n.name, want))
+                })
+                .collect()
+        };
+        let mut found = pick(&|a, b| a == b);
+        if found.is_empty() {
+            found = pick(&|a, b| a.trim().to_lowercase() == b.trim().to_lowercase());
+        }
+        // A row, its text and its switch share one name. An act means the switch, else the row.
+        for kind in [Press::Press, Press::Select] {
+            if found.len() > 1 && role.is_none() {
+                let controls: Vec<_> = found.iter().copied().filter(|n| press_of(&n.role) == kind).collect();
+                if controls.len() == 1 {
+                    found = controls;
+                }
+            }
+        }
+        match found[..] {
+            [node] => Ok((self.live(hwnd, snap.epoch, node)?, node.clone())),
+            [] => {
+                let wanted = name.as_deref().or(automation_id.as_deref()).unwrap_or("");
+                Err(RpcError::new(ErrorCode::NotFound, "no control in the window has that name or role")
+                    .hint("use a name from candidates, or observe the window")
+                    .candidates(name_candidates(snap.nodes.iter().map(|n| n.name.as_str()), wanted)))
+            }
+            _ => Err(RpcError::new(ErrorCode::AmbiguousTarget, format!("{} controls match", found.len()))
+                .hint("act on one candidate by its token")
+                .candidates(
+                    found
+                        .iter()
+                        .take(MAX_CANDIDATES)
+                        .map(|n| {
+                            let at = n.rect.center();
+                            let token = SnapshotToken::new(snap.epoch, n.index).format();
+                            format!("{token} {} {:?} at {},{}", n.role, n.name, at.x, at.y)
+                        })
+                        .collect(),
+                )),
+        }
+    }
+
+    // ── acting ──────────────────────────────────────────────────────────────────────────────
+
+    pub fn act(&mut self, req: &ActRequest) -> Done<ResponsePayload> {
+        let t = self.target(req.hwnd)?;
+        let (tier, detail) = self.act_on(&t, req)?;
+        Ok(ResponsePayload::Act {
+            tier_used: tier.into(),
+            resolved_point: None,
+            refound: false,
+            detail,
+            focus_verified: false,
+        })
+    }
+
+    fn act_on(&mut self, t: &Target, req: &ActRequest) -> Done<(&'static str, String)> {
+        let no_element = matches!(req.target, ElementTarget::Focused);
+        match &req.kind {
+            ActionKind::Invoke | ActionKind::Toggle => {
+                if let ElementTarget::Point { x, y, expect_frame } = req.target {
+                    let at = self.point(t, x, y, expect_frame)?;
+                    return match self.press_at(t, at) {
+                        Err(e) if e.code == ErrorCode::Unsupported && req.foreground_fallback => {
+                            click(t, at, MouseButton::Left, 1)
+                        }
+                        done => done,
+                    };
+                }
+                let (el, node) = self.locate(t.hwnd, &req.target)?;
+                match press(t, &el, &node.role, &format!("{:?}", node.name)) {
+                    Err(e) if e.code == ErrorCode::Unsupported && !node.rect.is_empty() => {
+                        click(t, node.rect.center(), MouseButton::Left, 1)
+                    }
+                    done => done,
+                }
+            }
+            ActionKind::Select => {
+                let (el, node) = self.locate(t.hwnd, &req.target)?;
+                select(&el).map_err(|e| act_error(e, &node))?;
+                Ok(("ax_select", format!("selected {:?}", node.name)))
+            }
+            ActionKind::Click { button, count } => {
+                let at = match req.target {
+                    ElementTarget::Point { x, y, expect_frame } => self.point(t, x, y, expect_frame)?,
+                    _ => {
+                        let (el, node) = self.locate(t.hwnd, &req.target)?;
+                        el.rect().filter(|r| !r.is_empty()).unwrap_or(node.rect).center()
+                    }
+                };
+                click(t, at, *button, *count)
+            }
+            ActionKind::Expand | ActionKind::Collapse => {
+                let open = matches!(req.kind, ActionKind::Expand);
+                let (el, node) = self.locate(t.hwnd, &req.target)?;
+                let name = if el.settable("AXDisclosing") { "AXDisclosing" } else { "AXExpanded" };
+                match el.set(name, &Cf::bool(open)) {
+                    Ok(()) => Ok(("ax_expand", format!("{} {:?}", if open { "opened" } else { "closed" }, node.name))),
+                    Err(_) if el.flag(name) == Some(open) => Ok(("ax_expand", format!("{:?} was already so", node.name))),
+                    Err(_) => press(t, &el, &node.role, &format!("{:?}", node.name)),
+                }
+            }
+            ActionKind::ScrollIntoView => {
+                let (el, node) = self.locate(t.hwnd, &req.target)?;
+                el.perform("AXScrollToVisible").map_err(|e| act_error(e, &node))?;
+                Ok(("ax_scroll", format!("scrolled {:?} into view", node.name)))
+            }
+            ActionKind::SetRangeValue { value } => {
+                let (el, node) = self.locate(t.hwnd, &req.target)?;
+                el.set("AXValue", &Cf::number(*value)).map_err(|e| act_error(e, &node))?;
+                Ok(("ax_value", format!("set {:?} to {value}", node.name)))
+            }
+            ActionKind::SetValue { value, submit } => {
+                let (el, node) = self.locate(t.hwnd, &req.target)?;
+                let done = set_value(t, &el, &node, value)?;
+                if *submit {
+                    submit_field(t, &el)?;
+                }
+                Ok(("ax_value", format!("{done}{}", if *submit { " and pressed Return" } else { "" })))
+            }
+            ActionKind::TypeText { text } | ActionKind::PasteText { text, .. } => {
+                if text.is_empty() {
+                    return fail(ErrorCode::InvalidRequest, "nothing to type");
+                }
+                let (el, what) = if no_element {
+                    let el = t.app.element("AXFocusedUIElement").ok_or_else(|| {
+                        RpcError::new(ErrorCode::FocusNotVerified, "nothing in this app has the keyboard; nothing was typed")
+                            .hint("name the field by label, element token or role")
+                    })?;
+                    (el, "the focused field".to_string())
+                } else {
+                    let (el, node) = self.locate(t.hwnd, &req.target)?;
+                    (el, format!("{:?}", node.name))
+                };
+                let tier = type_into(t, &el, text)?;
+                let submit = matches!(req.kind, ActionKind::PasteText { submit: true, .. });
+                if submit {
+                    submit_field(t, &el)?;
+                }
+                Ok((tier, format!("typed {} chars into {what}", text.chars().count())))
+            }
+            ActionKind::Hotkey { keys } => {
+                let chord = keys::chord(keys).map_err(|e| RpcError::new(ErrorCode::InvalidRequest, e))?;
+                if !no_element {
+                    let (el, _) = self.locate(t.hwnd, &req.target)?;
+                    focus(&el)?;
+                }
+                let combo = keys.join("+");
+                // An app in the background ignores many shortcuts, but its menu command still works.
+                if chord.flags & keys::COMMAND != 0
+                    && let Some(item) = menu_command(&t.app, chord)
+                {
+                    let name = item.text("AXTitle").unwrap_or_default();
+                    let (tier, done) = press(t, &item, "MenuItem", &format!("menu command {name:?} ({combo})"))?;
+                    return Ok((tier, done));
+                }
+                let watch = Watch::new(t.pid);
+                input::press_keys(t.pid, chord).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+                Ok(("posted_keys", format!("sent {combo} to {}{}", t.name, watch.report(Duration::from_millis(60)))))
+            }
+            ActionKind::Scroll { delta_x, delta_y } => {
+                let at = match req.target {
+                    ElementTarget::Focused => t.rect.center(),
+                    ElementTarget::Point { x, y, expect_frame } => self.point(t, x, y, expect_frame)?,
+                    _ => {
+                        let (el, node) = self.locate(t.hwnd, &req.target)?;
+                        el.rect().filter(|r| !r.is_empty()).unwrap_or(node.rect).center()
+                    }
+                };
+                input::scroll(t.spot(at)?, *delta_x, *delta_y).map_err(|e| RpcError::new(ErrorCode::Unsupported, e))?;
+                Ok(("posted_scroll", format!("scrolled ({delta_x}, {delta_y})")))
+            }
+            ActionKind::WindowState { state } => window_state(t, *state),
+            ActionKind::Place { x, y, width, height } => {
+                let moved = t
+                    .root
+                    .set_point("AXPosition", f64::from(*x), f64::from(*y))
+                    .and_then(|()| t.root.set_size("AXSize", f64::from(*width), f64::from(*height)))
+                    // Growing past the screen edge is clamped, so place it again at its final size.
+                    .and_then(|()| t.root.set_point("AXPosition", f64::from(*x), f64::from(*y)));
+                moved.map_err(|e| RpcError::new(ErrorCode::Unsupported, format!("the window cannot be placed: {e}")))?;
+                let r = t.root.rect().unwrap_or_default();
+                Ok(("window_place", format!("window now at ({}, {}) {}x{}", r.x, r.y, r.width, r.height)))
+            }
+            ActionKind::Locate => {
+                let (_, node) = self.locate(t.hwnd, &req.target)?;
+                let at = node.rect.center();
+                Ok(("locate", format!("{:?} at {},{}", node.name, at.x, at.y)))
+            }
+            ActionKind::Move => fail(ErrorCode::Unsupported, "the pointer belongs to the person; it is never moved"),
+        }
+    }
+
+    /// A point of the window's image as a screen point, if the window is still where it was.
+    fn point(&self, t: &Target, x: i32, y: i32, frame: Option<Rect>) -> Done<Point> {
+        if frame.is_some_and(|f| f != t.rect) {
+            return Err(RpcError::new(ErrorCode::StaleCapture, "the window moved or changed size; nothing was pressed")
+                .retryable(true)
+                .hint("capture the window again and read the point from the new image"));
+        }
+        let at = Point::new(t.rect.x + x, t.rect.y + y);
+        if !t.rect.contains(at) {
+            return fail(ErrorCode::OutOfBounds, format!("({x}, {y}) is outside the window"));
+        }
+        Ok(at)
+    }
+
+    /// Press the control the app itself reports at a point. Other apps' windows do not matter.
+    fn press_at(&self, t: &Target, at: Point) -> Done<(&'static str, String)> {
+        let nothing = || RpcError::new(ErrorCode::Unsupported, "no pressable control is there");
+        let mut el = t.app.at(f64::from(at.x), f64::from(at.y)).ok_or_else(nothing)?;
+        if el.window_id().is_some_and(|w| Some(w) != t.window()) {
+            return Err(RpcError::new(
+                ErrorCode::StaleCapture,
+                "another window of the same app covers that point; nothing was pressed",
+            )
+            .hint("list windows: a dialog or menu may be open"));
+        }
+        for _ in 0..16 {
+            let fields = el.fields().map_err(|_| nothing())?;
+            let role = common_role(&fields.role, &fields.subrole);
+            match press_of(&role) {
+                Press::Press | Press::Select => {
+                    let name = label(&role, &fields);
+                    if fields.enabled == Some(false) {
+                        return fail(ErrorCode::InvalidRequest, format!("{role} {name:?} is disabled"));
+                    }
+                    return press(t, &el, &role, &format!("{role} {name:?} at ({}, {})", at.x, at.y));
+                }
+                Press::Parent if el.actions().iter().any(|a| a == "AXPress") => {
+                    return press(t, &el, &role, &format!("{role} at ({}, {})", at.x, at.y));
+                }
+                Press::Parent => el = el.element("AXParent").ok_or_else(nothing)?,
+                Press::None => break,
+            }
+        }
+        Err(nothing())
+    }
+
+    // ── images ──────────────────────────────────────────────────────────────────────────────
+
+    /// The window whose image shows a target: for a menu bar item, its open menu or its icon.
+    fn image_window(&self, hwnd: u64) -> Done<screen::Win> {
+        if hwnd & MENU_BAR == 0 {
+            return u32::try_from(hwnd)
+                .ok()
+                .and_then(screen::window)
+                .ok_or_else(|| RpcError::new(ErrorCode::NotFound, format!("no window has hwnd {hwnd}")));
+        }
+        let pid = (hwnd & !MENU_BAR) as i32;
+        screen::windows(false)
+            .into_iter()
+            .filter(|w| w.pid == pid)
+            .max_by_key(|w| w.layer)
+            .ok_or_else(|| {
+                RpcError::new(ErrorCode::CaptureFailed, "this app shows no window or menu right now")
+                    .hint("press its menu bar item first")
+            })
+    }
+
+    pub fn capture(&mut self, req: &CaptureRequest) -> Done<(ResponsePayload, Vec<u8>)> {
+        let hwnd = req.hwnd.unwrap_or(0);
+        if hwnd == 0 {
+            return fail(ErrorCode::Unsupported, "only windows can be captured: pass hwnd or window");
+        }
+        let win = self.image_window(hwnd)?;
+        let image = screen::capture(win.id)
+            .map_err(|e| RpcError::new(ErrorCode::CaptureFailed, format!("could not capture the window: {e}")))?;
+        let bytes = encode(&image, req.format, req.quality).map_err(|e| RpcError::new(ErrorCode::CaptureFailed, e))?;
+        let payload = ResponsePayload::Capture {
+            backend: "screencapturekit".into(),
+            format: req.format,
+            width: image.width,
+            height: image.height,
+            capture_origin: Point::new(win.rect.x, win.rect.y),
+            physical_rect: win.rect,
+            bytes: bytes.len(),
+            hwnd: Some(hwnd),
+        };
+        Ok((payload, bytes))
+    }
+
+    pub fn focus_window(&mut self, hwnd: u64) -> Done<ResponsePayload> {
+        let t = self.target(hwnd).or_else(|_| {
+            // A window on another Space becomes readable once its app is in front.
+            if let Some(w) = u32::try_from(hwnd).ok().and_then(screen::window) {
+                screen::activate(w.pid);
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            self.target(hwnd)
+        })?;
+        window_state(&t, WindowStateOp::Focus)?;
+        Ok(ResponsePayload::FocusWindow { hwnd, title: t.title })
+    }
+
+    /// Run one of an app's menu commands by its titles, without opening the menu.
+    pub fn menu(&mut self, hwnd: u64, path: &[String]) -> Done<String> {
+        let t = self.target(hwnd)?;
+        let mut here = t.app.element("AXMenuBar").ok_or_else(|| {
+            RpcError::new(ErrorCode::Unsupported, format!("{} has no menu bar", t.name))
+        })?;
+        for (depth, want) in path.iter().enumerate() {
+            let mut items = here.elements("AXChildren").map_err(read_error)?;
+            // A menu bar item or submenu holds one menu, which holds the commands.
+            if depth > 0 {
+                items = items.iter().filter_map(|m| m.elements("AXChildren").ok()).flatten().collect();
+            }
+            let title = |i: &Ax| i.text("AXTitle").unwrap_or_default();
+            let clean = |s: &str| s.trim().trim_end_matches(['…', '.']).to_lowercase();
+            let Some(next) = items.iter().find(|i| clean(&title(i)) == clean(want)) else {
+                let names: Vec<String> = items.iter().map(title).collect();
+                return Err(RpcError::new(ErrorCode::NotFound, format!("no menu item {want:?}"))
+                    .candidates(name_candidates(names.iter().map(String::as_str), want)));
+            };
+            here = next.clone();
+        }
+        if here.flag("AXEnabled") == Some(false) {
+            return fail(ErrorCode::InvalidRequest, format!("{:?} is disabled", path.join(" > ")));
+        }
+        Ok(press(&t, &here, "MenuItem", &format!("menu command {:?}", path.join(" > ")))?.1)
+    }
+}
+
+/// Rows seldom have a name, and neither do the switches in them: what they mean is the text beside
+/// them. Name both after the first text of the row.
+fn name_rows(nodes: &mut [UiNode]) {
+    for row in 0..nodes.len() {
+        if press_of(&nodes[row].role) != Press::Select {
+            continue;
+        }
+        let end = (row + 1..nodes.len()).find(|&i| nodes[i].depth <= nodes[row].depth).unwrap_or(nodes.len());
+        let text = nodes[row + 1..end].iter().find_map(|n| match n.role.as_str() {
+            "Text" | "Heading" => Some(n.name.clone()),
+            "Edit" => n.value.clone(),
+            _ => None,
+        });
+        let Some(text) = text.filter(|t| !t.trim().is_empty()) else { continue };
+        for (i, node) in nodes[row..end].iter_mut().enumerate() {
+            if node.name.is_empty() && (i == 0 || press_of(&node.role) == Press::Press) {
+                node.name.clone_from(&text);
+            }
+        }
+    }
+}
+
+// ── listings ────────────────────────────────────────────────────────────────────────────────
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+fn intersect(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() {
+        return b;
+    }
+    Rect::from_ltrb(a.x.max(b.x), a.y.max(b.y), a.right().min(b.right()), a.bottom().min(b.bottom()))
+}
+
+fn number(v: f64) -> String {
+    if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v:.2}") }
+}
+
+fn label(role: &str, f: &Fields) -> String {
+    let value = || f.value.as_ref().and_then(Cf::as_string).unwrap_or_default();
+    let extra = match role {
+        "Edit" | "ComboBox" => f.placeholder.clone(),
+        "Text" | "Heading" => value(),
+        _ if press_of(role) == Press::Press => f.help.clone(),
+        _ => String::new(),
+    };
+    [&f.title, &f.description, &extra].into_iter().find(|s| !s.trim().is_empty()).cloned().unwrap_or_default()
+}
+
+fn node_of(el: &Ax, f: Fields, index: usize, depth: u16, offscreen: bool, leaf: bool, probes: &mut u32) -> UiNode {
+    let role = common_role(&f.role, &f.subrole);
+    let mut name = label(&role, &f);
+    let raw = f.value.as_ref();
+    let on = raw.and_then(Cf::as_i64);
+    let mut value = raw.and_then(|v| v.as_string().or_else(|| v.as_f64().map(number)));
+    let (mut selected, mut toggle_state) = (f.selected, None);
+    let mut actions: Vec<String> = Vec::new();
+    match role.as_str() {
+        "Text" | "Heading" => {
+            // Static text says the same thing in its value.
+            if let Some(v) = value.take()
+                && !v.trim().is_empty()
+            {
+                name = v;
+            }
+        }
+        "CheckBox" => {
+            toggle_state = Some(match on { Some(0) => "off", Some(1) => "on", _ => "indeterminate" }.to_string());
+            value = None;
+            actions.push("toggle".into());
+        }
+        "RadioButton" | "TabItem" => {
+            selected = Some(on == Some(1));
+            value = None;
+        }
+        "Document" => value = f.url.clone(),
+        "Edit" | "ComboBox" | "Slider" | "Spinner" => {
+            if *probes > 0 {
+                *probes -= 1;
+                if el.settable("AXValue") {
+                    actions.push("set_value".into());
+                }
+            }
+        }
+        _ => {}
+    }
+    match press_of(&role) {
+        Press::Press if role != "CheckBox" => actions.push("invoke".into()),
+        Press::Select => actions.push("select".into()),
+        // Web pages put click handlers on plain groups and images.
+        Press::Parent if leaf && matches!(role.as_str(), "Image" | "Group" | "Custom") && *probes > 0 => {
+            *probes -= 1;
+            if el.actions().iter().any(|a| a == "AXPress") {
+                actions.push("invoke".into());
+            }
+        }
+        _ => {}
+    }
+    if f.expanded.is_some() {
+        actions.push("expand_collapse".into());
+    }
+    UiNode {
+        index,
+        name,
+        value: value.filter(|v| !v.is_empty()),
+        automation_id: f.identifier,
+        class_name: None,
+        framework_id: None,
+        runtime_id: vec![el.identity()],
+        rect: f.rect.unwrap_or_default(),
+        depth,
+        enabled: f.enabled != Some(false) || !matches!(press_of(&role), Press::Press) && role != "Edit",
+        focused: f.focused,
+        offscreen,
+        selected: selected.filter(|s| *s),
+        toggle_state,
+        actions,
+        role,
+    }
+}
+
+// ── presses ─────────────────────────────────────────────────────────────────────────────────
+
+fn act_error(e: AxFailure, node: &UiNode) -> RpcError {
+    let what = format!("{} {:?}", node.role, node.name);
+    match e {
+        AxFailure::Gone => RpcError::new(ErrorCode::StaleToken, format!("{what} is gone; nothing was done")).retryable(true),
+        AxFailure::NoAnswer => RpcError::new(ErrorCode::Timeout, format!("{what} did not answer; the outcome is unknown"))
+            .retryable(false)
+            .hint("look at the window before trying again"),
+        AxFailure::Unsupported => RpcError::new(ErrorCode::Unsupported, format!("{what} does not support this")),
+        AxFailure::Other(_) => RpcError::new(ErrorCode::Internal, format!("{what}: {e}")),
+    }
+}
+
+/// Select a row the way a click does, and make sure it took. Rows that cannot be selected
+/// themselves are selected through the list that holds them.
+fn select(el: &Ax) -> Result<(), AxFailure> {
+    let is_selected = || el.flag("AXSelected") == Some(true);
+    match el.set("AXSelected", &Cf::bool(true)) {
+        Ok(()) if wait_for(120, is_selected) => return Ok(()),
+        Err(e @ (AxFailure::Gone | AxFailure::NoAnswer)) => return Err(e),
+        _ => {}
+    }
+    let mut list = el.element("AXParent");
+    for _ in 0..4 {
+        let Some(holder) = list else { break };
+        for name in ["AXSelectedRows", "AXSelectedChildren"] {
+            if !holder.settable(name) {
+                continue;
+            }
+            holder.set_elements(name, std::slice::from_ref(el))?;
+            let took = || is_selected() || holder.elements(name).is_ok_and(|s| s.contains(el));
+            return if wait_for(200, took) { Ok(()) } else { Err(AxFailure::Unsupported) };
+        }
+        list = holder.element("AXParent");
+    }
+    Err(AxFailure::Unsupported)
+}
+
+fn press(t: &Target, el: &Ax, role: &str, what: &str) -> Done<(&'static str, String)> {
+    if el.flag("AXEnabled") == Some(false) {
+        return fail(ErrorCode::InvalidRequest, format!("{what} is disabled"));
+    }
+    let watch = Watch::new(t.pid);
+    el.set_timeout(PRESS_WAIT);
+    let (tier, done, result) = if press_of(role) == Press::Select {
+        match select(el) {
+            // Rows in web pages and some lists take a press instead.
+            Err(AxFailure::Unsupported) => ("ax_press", "pressed", el.perform("AXPress")),
+            result => ("ax_select", "selected", result),
+        }
+    } else {
+        ("ax_press", "pressed", el.perform("AXPress"))
+    };
+    match result {
+        Ok(()) => {
+            // Most presses open nothing: look briefly, longer where a menu is expected.
+            let wait = if opens_menu(role) && !what.starts_with("menu command") { 250 } else { 120 };
+            Ok((tier, format!("{done} {what}{}", watch.report(Duration::from_millis(wait)))))
+        }
+        // The app is inside the press. An open menu or dialog holds it there, and that is success.
+        Err(AxFailure::NoAnswer) => match watch.opened() {
+            Some(_) => Ok((tier, format!("{done} {what}{}", watch.report(Duration::ZERO)))),
+            None => Err(RpcError::new(ErrorCode::Timeout, format!("{what}: the app did not return from the press; the outcome is unknown"))
+                .retryable(false)
+                .hint("look at the window and any new dialog before pressing again")),
+        },
+        Err(AxFailure::Gone) => Err(RpcError::new(ErrorCode::StaleToken, format!("{what} is gone; nothing was pressed")).retryable(true)),
+        Err(AxFailure::Unsupported) => Err(RpcError::new(ErrorCode::Unsupported, format!("{what} has no press action"))),
+        Err(e) => fail(ErrorCode::Internal, format!("{what}: {e}")),
+    }
+}
+
+fn click(t: &Target, at: Point, button: MouseButton, count: u8) -> Done<(&'static str, String)> {
+    let spot = t.spot(at)?;
+    let watch = Watch::new(t.pid);
+    input::click(spot, button, count).map_err(|e| RpcError::new(ErrorCode::Unsupported, e))?;
+    Ok((
+        "posted_click",
+        format!("clicked {button:?} x{count} at ({}, {}){}", at.x, at.y, watch.report(Duration::from_millis(120))),
+    ))
+}
+
+// ── text ────────────────────────────────────────────────────────────────────────────────────
+
+fn wait_for(limit_ms: u64, mut ready: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + Duration::from_millis(limit_ms);
+    loop {
+        if ready() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn unconfirmed(what: &str) -> RpcError {
+    RpcError::new(ErrorCode::Timeout, format!("could not confirm {what}; read the field before trying again")).retryable(false)
+}
+
+/// Give a field its app's keyboard focus. The app itself stays in the background.
+fn focus(el: &Ax) -> Done<()> {
+    let _ = el.set("AXFocused", &Cf::bool(true));
+    if wait_for(300, || el.flag("AXFocused") == Some(true)) {
+        return Ok(());
+    }
+    Err(RpcError::new(ErrorCode::FocusNotVerified, "the field did not take the keyboard; nothing was typed")
+        .hint("focus_window first, or set its value instead"))
+}
+
+/// Add text at the end of a field and confirm that it arrived.
+fn type_into(t: &Target, el: &Ax, text: &str) -> Done<&'static str> {
+    let secret = el.text("AXSubrole").as_deref() == Some("AXSecureTextField");
+    let before = el.text("AXValue");
+    if let Some(old) = &before
+        && !secret
+        && el.flag("AXEnabled") != Some(false)
+    {
+        let want = format!("{old}{text}");
+        // A text view takes an insertion, which keeps its styling and undo history.
+        if el.text("AXRole").as_deref() == Some("AXTextArea") && el.settable("AXSelectedText") {
+            let end = old.encode_utf16().count();
+            if el.set_caret(end).is_ok() && el.set("AXSelectedText", &Cf::string(text)).is_ok() {
+                if wait_for(400, || el.text("AXValue").is_some_and(|v| v != *old)) {
+                    return Ok("ax_insert");
+                }
+                return Err(unconfirmed("the typed text"));
+            }
+        }
+        if !text.contains(['\n', '\t']) && el.settable("AXValue") && el.set("AXValue", &Cf::string(&want)).is_ok() {
+            if wait_for(400, || el.text("AXValue").as_deref() == Some(&want)) {
+                return Ok("ax_value");
+            }
+            // A field that reformats what it is given still changed; one that did not needs keys.
+            if el.text("AXValue") != before {
+                return Err(unconfirmed("the typed text"));
+            }
+        }
+    }
+    focus(el)?;
+    input::type_text(t.pid, text).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+    if secret || before.is_none() || wait_for(600, || el.text("AXValue") != before) {
+        return Ok("posted_keys");
+    }
+    Err(unconfirmed("the typed text"))
+}
+
+fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
+    let name = format!("{:?}", node.name);
+    if node.role == "PopUpButton" {
+        return choose(t, el, &name, value);
+    }
+    if node.role == "CheckBox" {
+        let on = matches!(value.to_lowercase().as_str(), "on" | "true" | "1" | "yes");
+        if (el.attr("AXValue").ok().and_then(|v| v.as_i64()) == Some(1)) != on {
+            press(t, el, &node.role, &name)?;
+        }
+        return Ok(format!("{name} is {}", if on { "on" } else { "off" }));
+    }
+    if !el.settable("AXValue") {
+        return Err(RpcError::new(ErrorCode::Unsupported, format!("{} {name} takes no value", node.role))
+            .hint("type into it, or press it"));
+    }
+    let new = match value.parse::<f64>() {
+        Ok(n) if matches!(node.role.as_str(), "Slider" | "Spinner" | "ScrollBar") => Cf::number(n),
+        _ => Cf::string(value),
+    };
+    el.set("AXValue", &new).map_err(|e| act_error(e, node))?;
+    let secret = el.text("AXSubrole").as_deref() == Some("AXSecureTextField");
+    if node.role == "Edit" && !secret && !wait_for(400, || el.text("AXValue").as_deref() == Some(value)) {
+        return Err(unconfirmed(&format!("the value of {name}")));
+    }
+    Ok(format!("set {name}"))
+}
+
+/// Pick an option of a pop-up button and close its menu again.
+fn choose(t: &Target, el: &Ax, name: &str, option: &str) -> Done<String> {
+    let items = || -> Vec<Ax> {
+        el.elements("AXChildren")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|menu| menu.elements("AXChildren").ok())
+            .flatten()
+            .collect()
+    };
+    if el.text("AXValue").as_deref() == Some(option) {
+        return Ok(format!("{name} already shows {option:?}"));
+    }
+    press(t, el, "PopUpButton", name)?;
+    let mut options = Vec::new();
+    wait_for(800, || {
+        options = items();
+        !options.is_empty()
+    });
+    let title = |i: &Ax| i.text("AXTitle").unwrap_or_default();
+    let pick = options.iter().find(|i| title(i) == option).or_else(|| {
+        options.iter().find(|i| title(i).trim().to_lowercase() == option.trim().to_lowercase())
+    });
+    let Some(pick) = pick else {
+        // Never leave a menu open: it takes the person's next key presses.
+        for menu in el.elements("AXChildren").unwrap_or_default() {
+            let _ = menu.perform("AXCancel");
+        }
+        let names: Vec<String> = options.iter().map(title).collect();
+        return Err(RpcError::new(ErrorCode::NotFound, format!("{name} has no option {option:?}"))
+            .candidates(name_candidates(names.iter().map(String::as_str), option)));
+    };
+    pick.set_timeout(PRESS_WAIT);
+    let _ = pick.perform("AXPress");
+    if wait_for(600, || el.text("AXValue").is_none_or(|v| v.trim() == option.trim() || v == title(pick))) {
+        return Ok(format!("chose {option:?} in {name}"));
+    }
+    Err(unconfirmed(&format!("the choice in {name}")))
+}
+
+fn submit_field(t: &Target, el: &Ax) -> Done<()> {
+    if el.perform("AXConfirm").is_ok() {
+        return Ok(());
+    }
+    focus(el)?;
+    let enter = keys::Chord { flags: 0, key: 36 };
+    input::press_keys(t.pid, enter).map_err(|e| RpcError::new(ErrorCode::Internal, e))
+}
+
+// ── menus and windows ───────────────────────────────────────────────────────────────────────
+
+/// The enabled menu command a shortcut stands for.
+fn menu_command(app: &Ax, chord: keys::Chord) -> Option<Ax> {
+    // Menus describe a shortcut by its character and its modifiers besides Command.
+    let extra = i64::from(chord.flags & keys::SHIFT != 0)
+        | i64::from(chord.flags & keys::OPTION != 0) << 1
+        | i64::from(chord.flags & keys::CONTROL != 0) << 2;
+    let mut menus = app.element("AXMenuBar")?.elements("AXChildren").ok()?;
+    // The first menu is the system's Apple menu.
+    menus.drain(..menus.len().min(1));
+    let mut queue: VecDeque<(Ax, u8)> = menus.into_iter().map(|m| (m, 0)).collect();
+    while let Some((el, depth)) = queue.pop_front() {
+        for child in el.elements("AXChildren").unwrap_or_default() {
+            let shortcut = child.text("AXMenuItemCmdChar").unwrap_or_default().to_lowercase();
+            if !shortcut.is_empty()
+                && keys::chord(&[shortcut]).is_ok_and(|c| c.key == chord.key)
+                && child.attr("AXMenuItemCmdModifiers").ok().and_then(|m| m.as_i64()) == Some(extra)
+            {
+                return (child.flag("AXEnabled") != Some(false)).then_some(child);
+            }
+            if depth < 5 {
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+    None
+}
+
+fn window_state(t: &Target, state: WindowStateOp) -> Done<(&'static str, String)> {
+    let refuse = |e: AxFailure| RpcError::new(ErrorCode::Unsupported, format!("the window does not allow this: {e}"));
+    let button = |name: &str| {
+        t.root.element(name).ok_or(AxFailure::Unsupported).and_then(|b| b.perform("AXPress")).map_err(refuse)
+    };
+    match state {
+        WindowStateOp::Focus => {
+            let _ = t.root.set("AXMinimized", &Cf::bool(false));
+            let _ = t.root.perform("AXRaise");
+            screen::activate(t.pid);
+            if !wait_for(1_000, || screen::front_pid() == Some(t.pid)) {
+                return fail(ErrorCode::FocusNotVerified, format!("{} did not come to the front", t.name));
+            }
+        }
+        WindowStateOp::Minimize => t.root.set("AXMinimized", &Cf::bool(true)).map_err(refuse)?,
+        WindowStateOp::Restore => t.root.set("AXMinimized", &Cf::bool(false)).map_err(refuse)?,
+        WindowStateOp::Maximize => button("AXZoomButton")?,
+        WindowStateOp::Close => button("AXCloseButton")?,
+    }
+    Ok(("window_state", format!("window {state:?}")))
+}
+
+// ── requests that wait without holding the engine ───────────────────────────────────────────
+
+pub fn wait_change(engine: &Mutex<Engine>, req: &WaitChangeRequest) -> Done<ResponsePayload> {
+    let lock = || engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(req.timeout_ms.min(600_000));
+    let app = lock().target(req.hwnd)?.app;
+    let mut events = Box::new(0u64);
+    // SAFETY: `events` is declared before the watcher, so it is dropped after it.
+    let watcher = unsafe { Watcher::new(&app, &raw mut *events) };
+    let seen = || unsafe { std::ptr::read_volatile(&raw const *events) };
+    let mut quiet_since = Instant::now();
+    let mut last = 0;
+    loop {
+        let met = match &req.condition {
+            WaitCondition::Changed => seen() > 0,
+            WaitCondition::Stable => quiet_since.elapsed() >= Duration::from_millis(req.quiet_ms),
+            WaitCondition::TextPresent { text } | WaitCondition::TextGone { text } => {
+                let present = holds_text(&mut lock(), req.hwnd, text);
+                match (&req.condition, present) {
+                    (WaitCondition::TextPresent { .. }, Ok(found)) => found,
+                    (_, Ok(found)) => !found,
+                    // A window that closed no longer holds the text.
+                    (WaitCondition::TextGone { .. }, Err(e)) if e.code == ErrorCode::NotFound => true,
+                    (_, Err(e)) => return Err(e),
+                }
+            }
+        };
+        let result = |satisfied: bool, reason: &str| {
+            Ok(ResponsePayload::WaitChange { satisfied, events_seen: seen(), wake_reason: reason.into() })
+        };
+        if met {
+            return result(true, match req.condition {
+                WaitCondition::Changed => "changed",
+                WaitCondition::Stable => "stable",
+                WaitCondition::TextPresent { .. } => "text_present",
+                WaitCondition::TextGone { .. } => "text_gone",
+            });
+        }
+        if Instant::now() >= deadline {
+            return result(false, "timeout");
+        }
+        // Not every app announces every change, so look again now and then without one.
+        let step = if matches!(req.condition, WaitCondition::Stable) { 30 } else { 250 };
+        let until = deadline.min(Instant::now() + Duration::from_millis(step));
+        match &watcher {
+            Some(watcher) => watcher.wait(until),
+            None => std::thread::sleep(until.saturating_duration_since(Instant::now())),
+        }
+        if seen() != last {
+            last = seen();
+            quiet_since = Instant::now();
+        }
+    }
+}
+
+fn holds_text(engine: &mut Engine, hwnd: u64, text: &str) -> Done<bool> {
+    engine.observe(&whole(hwnd))?;
+    let want = text.to_lowercase();
+    let snap = engine.ledger.latest(hwnd).expect("just published");
+    Ok(snap.nodes.iter().any(|n| {
+        n.name.to_lowercase().contains(&want) || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&want))
+    }))
+}
+
+/// Start or reuse an app, file or URL without bringing it to the front.
+pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep) -> Done<ResponsePayload> {
+    let list = || engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner).windows(true);
+    let before = list();
+    let front = screen::front_pid();
+    let is_file = step.path.contains('/');
+    let mut open = Command::new("/usr/bin/open");
+    open.arg("-g");
+    if !(is_file || step.path.contains(':')) {
+        open.arg("-a");
+    }
+    open.arg(&step.path);
+    if !step.args.is_empty() {
+        open.arg("--args").args(&step.args);
+    }
+    let out = open.output().map_err(|e| RpcError::new(ErrorCode::Internal, format!("could not run open: {e}")))?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(RpcError::new(ErrorCode::NotFound, format!("could not open {:?}: {why}", step.path))
+            .hint("pass an app name (TextEdit), a full path or a URL"));
+    }
+    // An app is named by its bundle; a file or URL opens in whatever app owns it.
+    let stem = step.path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let app = stem.strip_suffix(".app").unwrap_or(stem);
+    let selector = step.wait_window.clone().unwrap_or(WindowSelector { title: None, process: Some(app.into()) });
+    let any_app = step.wait_window.is_none() && (is_file && !stem.ends_with(".app") || step.path.contains(':'));
+    let known = |w: &WindowInfo| before.iter().any(|b| b.hwnd == w.hwnd);
+    let found = |w: WindowInfo, new_window: bool| ResponsePayload::Launch {
+        new_window,
+        pid: Some(w.pid),
+        hwnd: Some(w.hwnd),
+        title: Some(w.title),
+        process_name: Some(w.process_name),
+    };
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(step.timeout_ms.min(60_000));
+    let give_back = || {
+        if let Some(front) = front
+            && screen::front_pid() != Some(front)
+        {
+            screen::activate(front);
+        }
+    };
+    loop {
+        let windows = list();
+        if let Some(w) = windows.iter().find(|w| !known(w) && !w.is_minimized && (any_app || selector.matches(w))) {
+            give_back();
+            return Ok(found(w.clone(), true));
+        }
+        // A running app may simply show the window it already had.
+        let old = windows.iter().find(|w| known(w) && selector.matches(w));
+        if start.elapsed() > Duration::from_millis(1_200)
+            && let Some(w) = old
+        {
+            give_back();
+            return Ok(found(w.clone(), false));
+        }
+        if Instant::now() >= deadline {
+            give_back();
+            return Ok(ResponsePayload::Launch { new_window: false, pid: None, hwnd: None, title: None, process_name: None });
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+}
+
+fn encode(image: &screen::Image, format: ImageFormat, quality: u8) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    match format {
+        ImageFormat::Jpeg => {
+            let side = |n: u32| u16::try_from(n).map_err(|_| "the window is too large for a JPEG".to_string());
+            jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100))
+                .encode(&image.rgba, side(image.width)?, side(image.height)?, jpeg_encoder::ColorType::Rgba)
+                .map_err(|e| format!("could not encode the image: {e}"))?;
+        }
+        ImageFormat::Png => {
+            // The fourth byte is padding, not transparency.
+            let rgb: Vec<u8> = image.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+            let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_compression(png::Compression::Fast);
+            encoder
+                .write_header()
+                .and_then(|mut w| w.write_image_data(&rgb))
+                .map_err(|e| format!("could not encode the image: {e}"))?;
+        }
+    }
+    Ok(out)
+}
