@@ -17,9 +17,9 @@ both a Mac and a Windows PC.
 ## Install
 
 ```sh
-mbx zigbuild --release --target aarch64-apple-darwin   # or cargo build --release on a Mac
-sh scripts/install.sh path/to/machand
-machand permissions --request
+cargo build --release
+sh scripts/install.sh target/release/machand
+~/.local/bin/machand permissions --request
 ```
 
 Turn on MacHand under System Settings > Privacy & Security, in both Accessibility and Screen &
@@ -47,3 +47,7 @@ machand call --op '{"method":"menu","window":{"process":"TextEdit"},"path":["Fil
 How window-server events reach background windows was learned from
 [Cua Driver](https://github.com/trycua/cua) (MIT) and
 [agent-desktop](https://github.com/vercel-labs/agent-desktop) (Apache-2.0).
+
+## License
+
+MIT or Apache-2.0, at your option. See `THIRD-PARTY-NOTICES.txt` for code based on other projects.
