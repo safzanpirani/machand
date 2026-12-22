@@ -1191,17 +1191,21 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
     if node.role == "PopUpButton" {
         return choose(t, el, &name, value);
     }
-    if node.role == "CheckBox" {
+    if matches!(node.role.as_str(), "CheckBox" | "RadioButton") {
+        let kind = if node.role == "CheckBox" { "checkbox" } else { "radio button" };
         let on = match value.trim().to_lowercase().as_str() {
             "on" | "true" | "1" | "yes" => true,
             "off" | "false" | "0" | "no" => false,
-            _ => return fail(ErrorCode::InvalidRequest, "a checkbox takes on or off"),
+            _ => return fail(ErrorCode::InvalidRequest, format!("a {kind} takes on or off")),
         };
+        if !on && kind == "radio button" {
+            return fail(ErrorCode::InvalidRequest, "a radio button turns off when another one is turned on");
+        }
         let state = || el.attr("AXValue").ok().and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)));
-        if state().ok_or_else(|| unconfirmed("the checkbox state"))? != i64::from(on) {
+        if state().ok_or_else(|| unconfirmed(&format!("the {kind} state")))? != i64::from(on) {
             press(t, el, &node.role, &name)?;
             if !wait_for(400, || state() == Some(i64::from(on))) {
-                return Err(unconfirmed("the checkbox change"));
+                return Err(unconfirmed(&format!("the {kind} change")));
             }
         }
         return Ok(format!("{name} is {}", if on { "on" } else { "off" }));
