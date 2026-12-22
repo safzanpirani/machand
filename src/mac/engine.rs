@@ -62,6 +62,9 @@ impl Target {
         let window = self.window().ok_or_else(|| {
             RpcError::new(ErrorCode::Unsupported, "a menu bar item takes presses, not clicks at a point")
         })?;
+        if !self.rect.contains(at) || screen::window(window).is_none_or(|w| w.pid != self.pid || w.rect != self.rect) {
+            return fail(ErrorCode::StaleCapture, "the point is no longer inside the same window; read it again");
+        }
         Ok(input::Spot {
             pid: self.pid,
             window,
@@ -317,7 +320,7 @@ impl Engine {
             let fields = match el.fields() {
                 Ok(fields) => fields,
                 Err(AxFailure::Gone) if depth > 0 => continue,
-                Err(e) if depth == 0 => return Err(read_error(e)),
+                Err(e) if depth == 0 || e == AxFailure::NoAnswer => return Err(read_error(e)),
                 Err(_) => {
                     truncated = true;
                     continue;
@@ -483,8 +486,24 @@ impl Engine {
         let mut probes = 0;
         let now = node_of(el, fields, node.index, node.depth, false, false, &mut probes);
         // Rows are reused while scrolling: the same element can show another item.
-        if (now.role != node.role && node.role != "ListItem") || (now.name != *own_name && node.role != "Edit") {
+        let promoted = node.role == "ListItem" && matches!(now.role.as_str(), "Group" | "Cell" | "Custom" | "Image");
+        if (now.role != node.role && !promoted) || now.name != *own_name || now.automation_id != node.automation_id {
             return Err(stale());
+        }
+        if hwnd & MENU_BAR == 0 && let Some(window) = el.element("AXWindow")
+            && window.window_id().is_some_and(|id| u64::from(id) != hwnd) {
+            // Sheets can have their own number.
+            if !window.element("AXParent").is_some_and(|p| p.window_id().map(u64::from) == Some(hwnd)) {
+                return Err(stale());
+            }
+        }
+        // A recycled row or switch can keep its own empty name while its inferred label changes.
+        if node.name != *own_name {
+            let t = self.target(hwnd)?;
+            let (nodes, elements, _) = self.walk(&t, ObserveScope { max_nodes: 5_000, max_depth: 64, include_offscreen: true, traverse_document: true })?;
+            if !nodes.iter().zip(elements).any(|(n, live)| live.el == *el && n.name == node.name && n.role == node.role) {
+                return Err(stale());
+            }
         }
         Ok(el.clone())
     }
@@ -601,8 +620,8 @@ impl Engine {
                 }
                 let (el, node) = self.locate(t.hwnd, &req.target)?;
                 match press(t, &el, &node.role, &format!("{:?}", node.name)) {
-                    Err(e) if e.code == ErrorCode::Unsupported && !node.rect.is_empty() => {
-                        click(t, node.rect.center(), MouseButton::Left, 1)
+                    Err(e) if e.code == ErrorCode::Unsupported => {
+                        click(t, live_center(&el)?, MouseButton::Left, 1)
                     }
                     done => done,
                 }
@@ -616,8 +635,8 @@ impl Engine {
                 let at = match req.target {
                     ElementTarget::Point { x, y, expect_frame } => self.point(t, x, y, expect_frame)?,
                     _ => {
-                        let (el, node) = self.locate(t.hwnd, &req.target)?;
-                        el.rect().filter(|r| !r.is_empty()).unwrap_or(node.rect).center()
+                        let (el, _) = self.locate(t.hwnd, &req.target)?;
+                        live_center(&el)?
                     }
                 };
                 click(t, at, *button, *count)
@@ -629,7 +648,8 @@ impl Engine {
                 match el.set(name, &Cf::bool(open)) {
                     Ok(()) => Ok(("ax_expand", format!("{} {:?}", if open { "opened" } else { "closed" }, node.name))),
                     Err(_) if el.flag(name) == Some(open) => Ok(("ax_expand", format!("{:?} was already so", node.name))),
-                    Err(_) => press(t, &el, &node.role, &format!("{:?}", node.name)),
+                    Err(AxFailure::Unsupported) => press(t, &el, &node.role, &format!("{:?}", node.name)),
+                    Err(e) => Err(act_error(e, &node)),
                 }
             }
             ActionKind::ScrollIntoView => {
@@ -654,10 +674,12 @@ impl Engine {
                     return fail(ErrorCode::InvalidRequest, "nothing to type");
                 }
                 let (el, what) = if no_element {
+                    take_keyboard(t)?;
                     let el = t.app.element("AXFocusedUIElement").ok_or_else(|| {
                         RpcError::new(ErrorCode::FocusNotVerified, "nothing in this app has the keyboard; nothing was typed")
                             .hint("name the field by label, element token or role")
                     })?;
+                    keyboard_pid(t, Some(&el))?;
                     (el, "the focused field".to_string())
                 } else {
                     let (el, node) = self.locate(t.hwnd, &req.target)?;
@@ -672,10 +694,13 @@ impl Engine {
             }
             ActionKind::Hotkey { keys } => {
                 let chord = keys::chord(keys).map_err(|e| RpcError::new(ErrorCode::InvalidRequest, e))?;
-                if !no_element {
+                let field = if no_element {
+                    None
+                } else {
                     let (el, _) = self.locate(t.hwnd, &req.target)?;
                     focus(&el)?;
-                }
+                    Some(el)
+                };
                 let combo = keys.join("+");
                 // An app in the background ignores many shortcuts, but its menu command still works.
                 if chord.flags & keys::COMMAND != 0
@@ -683,12 +708,15 @@ impl Engine {
                 {
                     let name = item.text("AXTitle").unwrap_or_default();
                     enable_command(t, &item, &format!("{name:?} ({combo})"))?;
+                    if field.is_some() {
+                        keyboard_pid(t, field.as_ref())?;
+                    }
                     let (tier, done) = press(t, &item, "MenuItem", &format!("menu command {name:?} ({combo})"))?;
                     return Ok((tier, done));
                 }
-                take_keyboard(t);
+                take_keyboard(t)?;
                 let watch = Watch::new(t.pid);
-                input::press_keys(keyboard_pid(t), chord).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+                input::press_keys(keyboard_pid(t, field.as_ref())?, chord).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
                 Ok(("posted_keys", format!("sent {combo} to {}{}", t.name, watch.report(Duration::from_millis(60)))))
             }
             ActionKind::Scroll { delta_x, delta_y } => {
@@ -696,8 +724,8 @@ impl Engine {
                     ElementTarget::Focused => t.rect.center(),
                     ElementTarget::Point { x, y, expect_frame } => self.point(t, x, y, expect_frame)?,
                     _ => {
-                        let (el, node) = self.locate(t.hwnd, &req.target)?;
-                        el.rect().filter(|r| !r.is_empty()).unwrap_or(node.rect).center()
+                        let (el, _) = self.locate(t.hwnd, &req.target)?;
+                        live_center(&el)?
                     }
                 };
                 input::scroll(t.spot(at)?, *delta_x, *delta_y).map_err(|e| RpcError::new(ErrorCode::Unsupported, e))?;
@@ -742,7 +770,8 @@ impl Engine {
     fn press_at(&self, t: &Target, at: Point) -> Done<(&'static str, String)> {
         let nothing = || RpcError::new(ErrorCode::Unsupported, "no pressable control is there");
         let mut el = t.app.at(f64::from(at.x), f64::from(at.y)).ok_or_else(nothing)?;
-        if el.window_id().is_some_and(|w| Some(w) != t.window()) {
+        let hit = el.window_id().or_else(|| el.element("AXWindow")?.window_id());
+        if hit.is_none() || hit != t.window() {
             return Err(RpcError::new(
                 ErrorCode::StaleCapture,
                 "another window of the same app covers that point; nothing was pressed",
@@ -991,7 +1020,7 @@ fn node_of(el: &Ax, f: Fields, index: usize, depth: u16, offscreen: bool, leaf: 
 fn act_error(e: AxFailure, node: &UiNode) -> RpcError {
     let what = format!("{} {:?}", node.role, node.name);
     match e {
-        AxFailure::Gone => RpcError::new(ErrorCode::StaleToken, format!("{what} is gone; nothing was done")).retryable(true),
+        AxFailure::Gone => unconfirmed(&format!("the action on {what}")),
         AxFailure::NoAnswer => RpcError::new(ErrorCode::Timeout, format!("{what} did not answer; the outcome is unknown"))
             .retryable(false)
             .hint("look at the window before trying again"),
@@ -1054,10 +1083,15 @@ fn press(t: &Target, el: &Ax, role: &str, what: &str) -> Done<(&'static str, Str
                 .retryable(false)
                 .hint("look at the window and any new dialog before pressing again")),
         },
-        Err(AxFailure::Gone) => Err(RpcError::new(ErrorCode::StaleToken, format!("{what} is gone; nothing was pressed")).retryable(true)),
+        Err(AxFailure::Gone) => Err(unconfirmed(&format!("the press on {what}"))),
         Err(AxFailure::Unsupported) => Err(RpcError::new(ErrorCode::Unsupported, format!("{what} has no press action"))),
         Err(e) => fail(ErrorCode::Internal, format!("{what}: {e}")),
     }
+}
+
+fn live_center(el: &Ax) -> Done<Point> {
+    el.rect().filter(|r| !r.is_empty()).map(|r| r.center())
+        .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "the control has no current position"))
 }
 
 fn click(t: &Target, at: Point, button: MouseButton, count: u8) -> Done<(&'static str, String)> {
@@ -1119,27 +1153,26 @@ fn type_into(t: &Target, el: &Ax, text: &str) -> Done<&'static str> {
         // A text view takes an insertion, which keeps its styling and undo history.
         if el.text("AXRole").as_deref() == Some("AXTextArea") && el.settable("AXSelectedText") {
             let end = old.encode_utf16().count();
-            if el.set_caret(end).is_ok() && el.set("AXSelectedText", &Cf::string(text)).is_ok() {
-                if wait_for(400, || el.text("AXValue").is_some_and(|v| v != *old)) {
-                    return Ok("ax_insert");
+            if el.set_caret(end).is_ok() {
+                match el.set("AXSelectedText", &Cf::string(text)) {
+                    Ok(()) if wait_for(400, || el.text("AXValue").as_deref() == Some(&want)) => return Ok("ax_insert"),
+                    Err(AxFailure::Unsupported) => {}
+                    _ => return Err(unconfirmed("the insertion")),
                 }
-                // It accepted the insertion and ignored it. Keys may still work.
             }
         }
-        if !text.contains(['\n', '\t']) && el.settable("AXValue") && el.set("AXValue", &Cf::string(&want)).is_ok() {
-            if wait_for(400, || el.text("AXValue").as_deref() == Some(&want)) {
-                return Ok("ax_value");
-            }
-            // A field that reformats what it is given still changed; one that did not needs keys.
-            if el.text("AXValue") != before {
-                return Err(unconfirmed("the typed text"));
+        if !text.contains(['\n', '\t']) && el.settable("AXValue") {
+            match el.set("AXValue", &Cf::string(&want)) {
+                Ok(()) if wait_for(400, || el.text("AXValue").as_deref() == Some(&want)) => return Ok("ax_value"),
+                Err(AxFailure::Unsupported) => {}
+                _ => return Err(unconfirmed("the typed text")),
             }
         }
     }
     focus(el)?;
-    take_keyboard(t);
-    input::type_text(keyboard_pid(t), text, page_editor).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
-    if secret || before.is_none() || wait_for(600, || el.text("AXValue") != before) {
+    take_keyboard(t)?;
+    input::type_text(|| typing_pid(t, el), text, page_editor).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+    if secret || before.is_none() || wait_for(600, || el.text("AXValue").is_some_and(|v| Some(&v) != before.as_ref())) {
         return Ok("posted_keys");
     }
     Err(unconfirmed("the typed text"))
@@ -1151,9 +1184,17 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
         return choose(t, el, &name, value);
     }
     if node.role == "CheckBox" {
-        let on = matches!(value.to_lowercase().as_str(), "on" | "true" | "1" | "yes");
-        if (el.attr("AXValue").ok().and_then(|v| v.as_i64()) == Some(1)) != on {
+        let on = match value.trim().to_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" => true,
+            "off" | "false" | "0" | "no" => false,
+            _ => return fail(ErrorCode::InvalidRequest, "a checkbox takes on or off"),
+        };
+        let state = || el.attr("AXValue").ok().and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)));
+        if state().ok_or_else(|| unconfirmed("the checkbox state"))? != i64::from(on) {
             press(t, el, &node.role, &name)?;
+            if !wait_for(400, || state() == Some(i64::from(on))) {
+                return Err(unconfirmed("the checkbox change"));
+            }
         }
         return Ok(format!("{name} is {}", if on { "on" } else { "off" }));
     }
@@ -1174,12 +1215,12 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
     let secret = el.text("AXSubrole").as_deref() == Some("AXSecureTextField");
     if node.role == "Edit" && !secret && !wait_for(if page_editor { 0 } else { 400 }, || el.text("AXValue").as_deref() == Some(value)) {
         // Editors in web pages ignore a new value: replace what they hold by typing over it.
-        if el.text("AXValue") == before && !value.is_empty() {
+        if page_editor && let Some(old) = before && !value.is_empty() {
             focus(el)?;
-            let _ = el.set_selection(0, before.unwrap_or_default().encode_utf16().count());
-            take_keyboard(t);
-            input::type_text(keyboard_pid(t), value, page_editor).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
-            if wait_for(600, || el.text("AXValue").is_some_and(|v| v.trim() == value.trim())) {
+            el.set_selection(0, old.encode_utf16().count()).map_err(|e| act_error(e, node))?;
+            take_keyboard(t)?;
+            input::type_text(|| typing_pid(t, el), value, page_editor).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+            if wait_for(600, || el.text("AXValue").as_deref() == Some(value)) {
                 return Ok(format!("typed over {name}"));
             }
         }
@@ -1203,8 +1244,7 @@ fn set_range(t: &Target, el: &Ax, node: &UiNode, want: f64) -> Done<(&'static st
     if wait_for(200, || close(fine)) {
         return done("ax_value");
     }
-    let rect = el.rect().unwrap_or(node.rect);
-    if !rect.is_empty() && high > low && rect.width > rect.height {
+    if let Some(rect) = el.rect().filter(|r| !r.is_empty() && high > low && r.width > r.height) {
         // The middle of the knob, which is about as wide as the track is tall, marks the value.
         let knob = f64::from(rect.height).min(f64::from(rect.width) / 4.0);
         let along = (want - low) / (high - low) * (f64::from(rect.width) - knob) + knob / 2.0;
@@ -1246,11 +1286,11 @@ fn choose(t: &Target, el: &Ax, name: &str, option: &str) -> Done<String> {
     let shows = || el.text("AXValue").is_some_and(|v| v.trim().eq_ignore_ascii_case(option.trim()));
     if in_page(el) {
         focus(el)?;
-        take_keyboard(t);
+        take_keyboard(t)?;
         // A page adds keys to what was spelled a moment ago, so a second try starts a new word.
         for pause in [0, 1_100] {
             std::thread::sleep(Duration::from_millis(pause));
-            input::spell(keyboard_pid(t), option).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+            input::spell(|| typing_pid(t, el), option).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
             if wait_for(350, shows) {
                 return Ok(format!("chose {option:?} in {name}"));
             }
@@ -1273,7 +1313,7 @@ fn choose(t: &Target, el: &Ax, name: &str, option: &str) -> Done<String> {
         for menu in el.elements("AXChildren").unwrap_or_default() {
             let _ = menu.perform("AXCancel");
         }
-        if options.is_empty() {
+        if options.is_empty() && has_keyboard(t) {
             let _ = input::press_keys(t.pid, keys::Chord { flags: 0, key: 53 });
         }
         let names: Vec<String> = options.iter().map(title).collect();
@@ -1281,37 +1321,46 @@ fn choose(t: &Target, el: &Ax, name: &str, option: &str) -> Done<String> {
             .candidates(name_candidates(names.iter().map(String::as_str), option)));
     };
     pick.set_timeout(PRESS_WAIT);
+    let chosen = title(pick);
     let _ = pick.perform("AXPress");
-    if wait_for(600, || el.text("AXValue").is_none_or(|v| v.trim() == option.trim() || v == title(pick))) {
+    if wait_for(600, || el.text("AXValue").is_some_and(|v| v.trim() == option.trim() || v == chosen)) {
         return Ok(format!("chose {option:?} in {name}"));
     }
     Err(unconfirmed(&format!("the choice in {name}")))
 }
 
 fn submit_field(t: &Target, el: &Ax) -> Done<()> {
-    if el.perform("AXConfirm").is_ok() {
-        return Ok(());
+    match el.perform("AXConfirm") {
+        Ok(()) => return Ok(()),
+        Err(AxFailure::Unsupported) => {}
+        Err(_) => return Err(unconfirmed("submission")),
     }
     focus(el)?;
     let enter = keys::Chord { flags: 0, key: 36 };
-    take_keyboard(t);
-    input::press_keys(keyboard_pid(t), enter).map_err(|e| RpcError::new(ErrorCode::Internal, e))
+    take_keyboard(t)?;
+    input::press_keys(keyboard_pid(t, Some(el))?, enter).map_err(|e| RpcError::new(ErrorCode::Internal, e))
 }
 
 // ── menus and windows ───────────────────────────────────────────────────────────────────────
 
 /// Whether keys sent to the app reach this window.
 fn has_keyboard(t: &Target) -> bool {
-    t.app.element("AXFocusedWindow").and_then(|w| w.window_id()).is_some_and(|w| u64::from(w) == t.hwnd)
+    t.app.element("AXFocusedWindow").is_some_and(|w| is_window(t, &w))
+}
+
+/// Whether `window` is the target or a sheet on it. A sheet has a number of its own.
+fn is_window(t: &Target, window: &Ax) -> bool {
+    let is_target = |w: &Ax| w.window_id().is_some_and(|id| u64::from(id) == t.hwnd);
+    is_target(window) || window.text("AXRole").as_deref() == Some("AXSheet") && window.element("AXParent").is_some_and(|p| is_target(&p))
 }
 
 /// Make the window the one that gets keys inside its app, without bringing the app forward.
-fn take_keyboard(t: &Target) {
-    if t.hwnd & MENU_BAR != 0 || has_keyboard(t) || screen::front_pid() == Some(t.pid) {
-        return;
+fn take_keyboard(t: &Target) -> Done<()> {
+    if has_keyboard(t) || (t.window().is_some() && screen::front_pid() != Some(t.pid)
+        && make_key(t) && wait_for(300, || has_keyboard(t))) {
+        return Ok(());
     }
-    make_key(t);
-    wait_for(300, || has_keyboard(t));
+    fail(ErrorCode::FocusNotVerified, "the requested window does not have the keyboard in this app")
 }
 
 fn make_key(t: &Target) -> bool {
@@ -1319,9 +1368,24 @@ fn make_key(t: &Target) -> bool {
     u32::try_from(t.hwnd).is_ok_and(|window| input::make_key(window, before))
 }
 
+// A Tab, Return or a change in the app can move focus between chunks of one request.
+fn typing_pid(t: &Target, el: &Ax) -> Result<i32, String> {
+    keyboard_pid(t, Some(el)).map_err(|_| "keyboard focus changed; some of the text may already have arrived".into())
+}
+
 /// The process that gets keys: file pickers and some web views run in one of their own.
-fn keyboard_pid(t: &Target) -> i32 {
-    t.app.element("AXFocusedUIElement").and_then(|e| e.pid()).unwrap_or(t.pid)
+fn keyboard_pid(t: &Target, expected: Option<&Ax>) -> Done<i32> {
+    let focused = t.app.element("AXFocusedUIElement");
+    if !has_keyboard(t) || expected.is_some_and(|el| focused.as_ref() != Some(el)) {
+        return fail(ErrorCode::FocusNotVerified, "keyboard focus changed; no keys were sent");
+    }
+    let Some(el) = focused else { return Ok(t.pid) };
+    let window = el.element("AXWindow");
+    let pid = el.pid().ok_or_else(|| RpcError::new(ErrorCode::FocusNotVerified, "no process owns the keyboard focus"))?;
+    if window.map_or(pid != t.pid && el.window_id() != t.window(), |w| !is_window(t, &w)) {
+        return fail(ErrorCode::FocusNotVerified, "the focused control belongs to another window");
+    }
+    Ok(pid)
 }
 
 /// An app in the background has no active window, so it turns off the commands that act on one.
@@ -1332,6 +1396,9 @@ fn enable_command(t: &Target, item: &Ax, what: &str) -> Done<()> {
         wait_for(250, || enabled() && has_keyboard(t));
         // An app that was never in front takes longer to turn its commands on.
         wait_for(700, enabled);
+    }
+    if t.window().is_some() && !has_keyboard(t) {
+        return fail(ErrorCode::FocusNotVerified, "the requested window is not the app's key window; no menu command was sent");
     }
     if enabled() {
         return Ok(());
@@ -1378,7 +1445,7 @@ fn window_state(t: &Target, state: WindowStateOp) -> Done<(&'static str, String)
             let _ = t.root.set("AXMinimized", &Cf::bool(false));
             let _ = t.root.perform("AXRaise");
             screen::activate(t.pid);
-            if !wait_for(1_000, || screen::front_pid() == Some(t.pid)) {
+            if !wait_for(1_000, || screen::front_pid() == Some(t.pid) && has_keyboard(t)) {
                 return fail(ErrorCode::FocusNotVerified, format!("{} did not come to the front", t.name));
             }
         }
@@ -1397,10 +1464,9 @@ pub fn wait_change(engine: &Mutex<Engine>, req: &WaitChangeRequest) -> Done<Resp
     let start = Instant::now();
     let deadline = start + Duration::from_millis(req.timeout_ms.min(600_000));
     let app = lock().target(req.hwnd)?.app;
-    let mut events = Box::new(0u64);
-    // SAFETY: `events` is declared before the watcher, so it is dropped after it.
-    let watcher = unsafe { Watcher::new(&app, &raw mut *events) };
-    let seen = || unsafe { std::ptr::read_volatile(&raw const *events) };
+    let events = std::cell::Cell::new(0u64);
+    let watcher = Watcher::new(&app, &events);
+    let seen = || events.get();
     let mut quiet_since = Instant::now();
     let mut last = 0;
     loop {
@@ -1408,12 +1474,13 @@ pub fn wait_change(engine: &Mutex<Engine>, req: &WaitChangeRequest) -> Done<Resp
             WaitCondition::Changed => seen() > 0,
             WaitCondition::Stable => quiet_since.elapsed() >= Duration::from_millis(req.quiet_ms),
             WaitCondition::TextPresent { text } | WaitCondition::TextGone { text } => {
-                let present = holds_text(&mut lock(), req.hwnd, text);
+                let present = holds_text(&mut lock(), req.hwnd, text, matches!(req.condition, WaitCondition::TextGone { .. }));
                 match (&req.condition, present) {
                     (WaitCondition::TextPresent { .. }, Ok(found)) => found,
                     (_, Ok(found)) => !found,
                     // A window that closed no longer holds the text.
-                    (WaitCondition::TextGone { .. }, Err(e)) if e.code == ErrorCode::NotFound => true,
+                    (WaitCondition::TextGone { .. }, Err(e)) if e.code == ErrorCode::NotFound
+                        && u32::try_from(req.hwnd).is_ok_and(|id| screen::window(id).is_none()) => true,
                     (_, Err(e)) => return Err(e),
                 }
             }
@@ -1446,17 +1513,21 @@ pub fn wait_change(engine: &Mutex<Engine>, req: &WaitChangeRequest) -> Done<Resp
     }
 }
 
-fn holds_text(engine: &mut Engine, hwnd: u64, text: &str) -> Done<bool> {
+fn holds_text(engine: &mut Engine, hwnd: u64, text: &str, require_complete: bool) -> Done<bool> {
     engine.observe(&whole(hwnd))?;
     let want = text.to_lowercase();
     let snap = engine.ledger.latest(hwnd).expect("just published");
-    Ok(snap.nodes.iter().any(|n| {
+    let found = snap.nodes.iter().any(|n| {
         n.name.to_lowercase().contains(&want) || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&want))
-    }))
+    });
+    if require_complete && !found && snap.truncated {
+        return fail(ErrorCode::Unsupported, "the listing was incomplete; cannot confirm that text is absent");
+    }
+    Ok(found)
 }
 
 /// Start or reuse an app, file or URL without bringing it to the front.
-pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep) -> Done<ResponsePayload> {
+pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep, request_deadline: Instant) -> Done<ResponsePayload> {
     let list = || engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner).windows(true);
     let before = list();
     let front = screen::front_pid();
@@ -1470,6 +1541,9 @@ pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep) -> Done<ResponsePayload
     if !step.args.is_empty() {
         open.arg("--args").args(&step.args);
     }
+    if Instant::now() >= request_deadline {
+        return fail(ErrorCode::Timeout, "request expired before launching");
+    }
     let out = open.output().map_err(|e| RpcError::new(ErrorCode::Internal, format!("could not run open: {e}")))?;
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1480,7 +1554,8 @@ pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep) -> Done<ResponsePayload
     let stem = step.path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     let app = stem.strip_suffix(".app").unwrap_or(stem);
     let selector = step.wait_window.clone().unwrap_or(WindowSelector { title: None, process: Some(app.into()) });
-    let any_app = step.wait_window.is_none() && (is_file && !stem.ends_with(".app") || step.path.contains(':'));
+    let document = step.wait_window.is_none() && (is_file && !stem.ends_with(".app") || step.path.contains(':'));
+    let handler = if document { screen::handler(&step.path) } else { None };
     let known = |w: &WindowInfo| before.iter().any(|b| b.hwnd == w.hwnd);
     let found = |w: WindowInfo, new_window: bool| ResponsePayload::Launch {
         new_window,
@@ -1490,30 +1565,35 @@ pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep) -> Done<ResponsePayload
         process_name: Some(w.process_name),
     };
     let start = Instant::now();
-    let deadline = start + Duration::from_millis(step.timeout_ms.min(60_000));
-    let give_back = || {
+    let deadline = request_deadline.min(start + Duration::from_millis(step.timeout_ms.min(60_000)));
+    let give_back = |opened: u32| {
         if let Some(front) = front
-            && screen::front_pid() != Some(front)
+            && front != opened as i32 && screen::front_pid() == Some(opened as i32)
         {
             screen::activate(front);
         }
     };
+    // A file or link belongs to the app that opens its kind, whatever that app is called.
+    let wanted = |w: &WindowInfo| match (&handler, document) {
+        (Some(url), true) => screen::bundle_url(w.pid as i32).as_ref() == Some(url),
+        (None, true) => false,
+        _ => selector.matches(w),
+    };
     loop {
         let windows = list();
-        if let Some(w) = windows.iter().find(|w| !known(w) && !w.is_minimized && (any_app || selector.matches(w))) {
-            give_back();
+        if let Some(w) = windows.iter().find(|w| !known(w) && !w.is_minimized && wanted(w)) {
+            give_back(w.pid);
             return Ok(found(w.clone(), true));
         }
         // A running app may simply show the window it already had.
-        let old = windows.iter().find(|w| known(w) && selector.matches(w));
+        let old = windows.iter().find(|w| known(w) && wanted(w));
         if start.elapsed() > Duration::from_millis(1_200)
             && let Some(w) = old
         {
-            give_back();
+            give_back(w.pid);
             return Ok(found(w.clone(), false));
         }
         if Instant::now() >= deadline {
-            give_back();
             return Ok(ResponsePayload::Launch { new_window: false, pid: None, hwnd: None, title: None, process_name: None });
         }
         std::thread::sleep(Duration::from_millis(80));

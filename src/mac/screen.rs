@@ -178,6 +178,29 @@ pub fn activate(pid: i32) -> bool {
     })
 }
 
+/// Match new file/URL windows to the default handler, not the first unrelated window to appear.
+pub fn handler(path: &str) -> Option<Cf> {
+    autoreleasepool(|_| unsafe {
+        let text = Cf::string(path);
+        let name = text.raw().cast::<AnyObject>();
+        let url: Option<Retained<AnyObject>> = if !path.starts_with('/') && path.contains(':') {
+            msg_send![class!(NSURL), URLWithString: name]
+        } else {
+            msg_send![class!(NSURL), fileURLWithPath: name]
+        };
+        let application: Option<Retained<AnyObject>> = msg_send![&*workspace(), URLForApplicationToOpenURL: &*url?];
+        Cf::borrowed(Retained::as_ptr(&application?).cast())
+    })
+}
+
+pub fn bundle_url(pid: i32) -> Option<Cf> {
+    autoreleasepool(|_| unsafe {
+        let app: Option<Retained<AnyObject>> = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+        let url: Option<Retained<AnyObject>> = msg_send![&*app?, bundleURL];
+        Cf::borrowed(Retained::as_ptr(&url?).cast())
+    })
+}
+
 /// Running apps without a Dock icon: the ones that may live in the menu bar only.
 pub fn accessory_apps() -> Vec<(i32, String)> {
     autoreleasepool(|_| {

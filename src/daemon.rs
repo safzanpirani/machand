@@ -6,7 +6,7 @@ use crate::mac::{input, screen};
 use crate::socket_path;
 use serde_json::{Value, json};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -30,13 +30,17 @@ pub fn serve() -> Result<(), String> {
     let path = socket_path();
     let dir = path.parent().ok_or("no folder for the socket")?;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    let info = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if !info.is_dir() || info.mode() & 0o077 != 0 || info.uid() != unsafe { getuid() } {
+        return Err(format!("{} must be a private directory owned by this user", dir.display()));
+    }
     if UnixStream::connect(&path).is_ok() {
         return Err(format!("another machand already answers on {}", path.display()));
     }
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    Ax::set_default_timeout();
     STARTED.get_or_init(Instant::now);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -46,11 +50,12 @@ pub fn serve() -> Result<(), String> {
     screen::run_app()
 }
 
+unsafe extern "C" {
+    fn getpeereid(fd: i32, uid: *mut u32, gid: *mut u32) -> i32;
+    fn getuid() -> u32;
+}
+
 fn same_user(stream: &UnixStream) -> bool {
-    unsafe extern "C" {
-        fn getpeereid(fd: i32, uid: *mut u32, gid: *mut u32) -> i32;
-        fn getuid() -> u32;
-    }
     let (mut uid, mut gid) = (u32::MAX, 0);
     unsafe { getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0 && uid == getuid() }
 }
@@ -67,12 +72,20 @@ fn client(mut stream: UnixStream) {
     }
 }
 
+fn in_time(deadline: Instant) -> Done<()> {
+    if Instant::now() >= deadline {
+        return Err(RpcError::new(ErrorCode::Timeout, "request expired before this step could start"));
+    }
+    Ok(())
+}
+
 fn answer(request: Value) -> (Value, Vec<u8>) {
     let start = Instant::now();
+    let deadline = start + Duration::from_millis(request["deadline_ms"].as_u64().unwrap_or(600_000).min(600_000));
     let id = request["id"].as_u64().unwrap_or(0);
     let took = || start.elapsed().as_millis() as u64;
     // Two requests the shared format does not have.
-    if let Some(reply) = own_request(&request["op"]) {
+    if let Some(reply) = own_request(&request["op"], deadline) {
         let value = match reply {
             Ok(result) => json!({"id": id, "ok": true, "elapsed_ms": took(), "result": result}),
             Err(e) => json!({"id": id, "ok": false, "elapsed_ms": took(), "error": e}),
@@ -82,7 +95,7 @@ fn answer(request: Value) -> (Value, Vec<u8>) {
     let mut others = Vec::new();
     let (mut reply, body) = match serde_json::from_value::<RequestEnvelope>(request) {
         Err(e) => (ResponseEnvelope::err(id, took(), RpcError::new(ErrorCode::InvalidRequest, format!("bad request: {e}"))), Vec::new()),
-        Ok(request) => match run(&request.op, &mut others) {
+        Ok(request) => match run(&request.op, &mut others, deadline) {
             Ok((payload, body)) => (ResponseEnvelope::ok(id, took(), payload), body),
             Err(e) => (ResponseEnvelope::err(id, took(), e), Vec::new()),
         },
@@ -91,7 +104,7 @@ fn answer(request: Value) -> (Value, Vec<u8>) {
     (serde_json::to_value(&reply).unwrap_or_else(|e| json!({"id": id, "ok": false, "error": {"code": "internal", "message": e.to_string()}})), body)
 }
 
-fn own_request(op: &Value) -> Option<Done<Value>> {
+fn own_request(op: &Value, deadline: Instant) -> Option<Done<Value>> {
     match op["method"].as_str()? {
         "permissions" => {
             let ask = op["request"].as_bool() == Some(true);
@@ -106,6 +119,7 @@ fn own_request(op: &Value) -> Option<Done<Value>> {
             let window: Option<WindowSelector> = serde_json::from_value(op["window"].clone()).unwrap_or(None);
             let mut engine = locked_engine();
             let (hwnd, _) = engine.resolve(op["hwnd"].as_u64().unwrap_or(0), window.as_ref())?;
+            in_time(deadline)?;
             let detail = engine.menu(hwnd, &path)?;
             Ok(json!({"kind": "act", "tier_used": "ax_menu", "refound": false, "detail": detail, "resolved_point": null}))
         })()),
@@ -126,7 +140,7 @@ fn ready() -> Done<()> {
     Ok(())
 }
 
-fn run(op: &RequestOp, others: &mut Vec<WindowMatch>) -> Done<(ResponsePayload, Vec<u8>)> {
+fn run(op: &RequestOp, others: &mut Vec<WindowMatch>, deadline: Instant) -> Done<(ResponsePayload, Vec<u8>)> {
     let plain = |payload| Ok((payload, Vec::new()));
     match op {
         RequestOp::Ping => plain(ResponsePayload::Pong {
@@ -171,13 +185,14 @@ fn run(op: &RequestOp, others: &mut Vec<WindowMatch>) -> Done<(ResponsePayload, 
                     let hwnd = pick(&mut engine, req.hwnd.unwrap_or(0), req.window.as_ref(), others)?;
                     engine.capture(&CaptureRequest { hwnd: Some(hwnd), ..req.clone() })
                 }
-                RequestOp::Batch(batch) => plain(run_batch(batch, others)?),
-                RequestOp::Observe(r) => plain(step(&BatchStep::Observe(r.clone()), 0, others)?),
-                RequestOp::Find(r) => plain(step(&BatchStep::Find(r.clone()), 0, others)?),
-                RequestOp::WaitChange(r) => plain(step(&BatchStep::Wait(r.clone()), 0, others)?),
+                RequestOp::Batch(batch) => plain(run_batch(batch, others, deadline)?),
+                RequestOp::Observe(r) => plain(step(&BatchStep::Observe(r.clone()), 0, others, deadline)?),
+                RequestOp::Find(r) => plain(step(&BatchStep::Find(r.clone()), 0, others, deadline)?),
+                RequestOp::WaitChange(r) => plain(step(&BatchStep::Wait(r.clone()), 0, others, deadline)?),
                 RequestOp::Act(r) => {
                     let mut engine = locked_engine();
                     let hwnd = pick(&mut engine, r.hwnd, r.window.as_ref(), others)?;
+                    in_time(deadline)?;
                     plain(engine.act(&ActRequest { hwnd, window: None, ..r.clone() })?)
                 }
                 _ => unreachable!("handled above"),
@@ -193,7 +208,8 @@ fn pick(engine: &mut Engine, hwnd: u64, window: Option<&WindowSelector>, others:
 }
 
 /// Run one step. `default` is the window of steps that name none.
-fn step(step: &BatchStep, default: u64, others: &mut Vec<WindowMatch>) -> Done<ResponsePayload> {
+fn step(step: &BatchStep, default: u64, others: &mut Vec<WindowMatch>, deadline: Instant) -> Done<ResponsePayload> {
+    in_time(deadline)?;
     let mut window = |hwnd: u64, selector: Option<&WindowSelector>| {
         let hwnd = if hwnd == 0 && selector.is_none() { default } else { hwnd };
         pick(&mut locked_engine(), hwnd, selector, others)
@@ -209,16 +225,21 @@ fn step(step: &BatchStep, default: u64, others: &mut Vec<WindowMatch>) -> Done<R
         }
         BatchStep::Wait(r) => {
             let hwnd = window(r.hwnd, r.window.as_ref())?;
-            wait_change(engine(), &WaitChangeRequest { hwnd, window: None, ..r.clone() })
+            let timeout_ms = r.timeout_ms.min(deadline.saturating_duration_since(Instant::now()).as_millis() as u64);
+            wait_change(engine(), &WaitChangeRequest { hwnd, window: None, timeout_ms, ..r.clone() })
         }
         BatchStep::FocusWindow(r) => {
             let hwnd = window(r.hwnd, r.window.as_ref())?;
-            locked_engine().focus_window(hwnd)
+            let mut engine = locked_engine();
+            in_time(deadline)?;
+            engine.focus_window(hwnd)
         }
-        BatchStep::Launch(r) => launch(engine(), r),
+        BatchStep::Launch(r) => launch(engine(), r, deadline),
         BatchStep::Act(a) => {
             let hwnd = window(a.hwnd, a.window.as_ref())?;
-            let done = locked_engine().act(&ActRequest {
+            let mut engine = locked_engine();
+            in_time(deadline)?;
+            let done = engine.act(&ActRequest {
                 hwnd,
                 window: None,
                 target: a.target.clone(),
@@ -227,13 +248,14 @@ fn step(step: &BatchStep, default: u64, others: &mut Vec<WindowMatch>) -> Done<R
                 refind_stale_tokens: false,
                 human_pause_ms: 0,
             });
-            std::thread::sleep(Duration::from_millis(a.delay_after_ms.min(2_000)));
+            drop(engine);
+            std::thread::sleep(Duration::from_millis(a.delay_after_ms.min(2_000)).min(deadline.saturating_duration_since(Instant::now())));
             done
         }
     }
 }
 
-fn run_batch(batch: &BatchRequest, others: &mut Vec<WindowMatch>) -> Done<ResponsePayload> {
+fn run_batch(batch: &BatchRequest, others: &mut Vec<WindowMatch>, deadline: Instant) -> Done<ResponsePayload> {
     if batch.steps.is_empty() || batch.steps.len() > 64 {
         return Err(RpcError::new(ErrorCode::InvalidRequest, "batch requires 1..=64 steps"));
     }
@@ -246,7 +268,7 @@ fn run_batch(batch: &BatchRequest, others: &mut Vec<WindowMatch>) -> Done<Respon
         if !named && matches!(s, BatchStep::Launch(_)) {
             default = 0;
         }
-        let done = step(s, default, others);
+        let done = step(s, default, others, deadline);
         if let (false, Ok(ResponsePayload::Launch { new_window: true, hwnd: Some(hwnd), .. } | ResponsePayload::FocusWindow { hwnd, .. })) =
             (named, &done)
         {

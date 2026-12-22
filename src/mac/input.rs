@@ -35,8 +35,8 @@ type PostToPid = unsafe extern "C" fn(i32, CFTypeRef);
 type SetAuthentication = unsafe extern "C" fn(CFTypeRef, *mut AnyObject);
 type MainConnection = unsafe extern "C" fn() -> u32;
 type WindowOwner = unsafe extern "C" fn(u32, u32, *mut u32) -> i32;
-type ConnectionProcess = unsafe extern "C" fn(u32, *mut [u8; 8]) -> i32;
-type PostRecord = unsafe extern "C" fn(*const [u8; 8], *const u8) -> i32;
+type ConnectionProcess = unsafe extern "C" fn(u32, *mut [u32; 2]) -> i32;
+type PostRecord = unsafe extern "C" fn(*const [u32; 2], *const u8) -> i32;
 
 /// Private window-server calls: how an event names its window, how a web-based app comes to accept
 /// it, and how a window gets the keyboard inside its own app. What they do was learned from
@@ -126,7 +126,7 @@ pub fn make_key(window: u32, before: Option<u32>) -> bool {
         return false;
     };
     let mut id = 0;
-    let mut serial = [0u8; 8];
+    let mut serial = [0u32; 2];
     unsafe {
         if owner(connection(), window, &raw mut id) != 0 || process(id, &raw mut serial) != 0 {
             return false;
@@ -253,28 +253,28 @@ pub fn press_keys(pid: i32, chord: Chord) -> Result<(), String> {
 
 /// Type text into whatever holds the keyboard inside the app. With `soft_breaks` a new line is
 /// Shift+Return, because Return alone sends the message in most web editors.
-pub fn type_text(pid: i32, text: &str, soft_breaks: bool) -> Result<(), String> {
+pub fn type_text(pid: impl Fn() -> Result<i32, String>, text: &str, soft_breaks: bool) -> Result<(), String> {
     const RETURN: u16 = 36;
     const TAB: u16 = 48;
     for (n, line) in text.replace("\r\n", "\n").split('\n').enumerate() {
         if n > 0 {
-            key(pid, RETURN, if soft_breaks { keys::SHIFT } else { 0 }, None)?;
+            key(pid()?, RETURN, if soft_breaks { keys::SHIFT } else { 0 }, None)?;
         }
         for (m, part) in line.split('\t').enumerate() {
             if m > 0 {
-                key(pid, TAB, 0, None)?;
+                key(pid()?, TAB, 0, None)?;
             }
             // One event carries at most 20 UTF-16 units; never split a character between two.
             let mut chunk: Vec<u16> = Vec::new();
             for c in part.chars() {
                 if chunk.len() + c.len_utf16() > 20 {
-                    key(pid, 0, 0, Some(&chunk))?;
+                    key(pid()?, 0, 0, Some(&chunk))?;
                     chunk.clear();
                 }
                 chunk.extend_from_slice(c.encode_utf16(&mut [0; 2]));
             }
             if !chunk.is_empty() {
-                key(pid, 0, 0, Some(&chunk))?;
+                key(pid()?, 0, 0, Some(&chunk))?;
             }
         }
     }
@@ -282,10 +282,10 @@ pub fn type_text(pid: i32, text: &str, soft_breaks: bool) -> Result<(), String> 
 }
 
 /// Press one key per character, as lists do that jump to the option being spelled.
-pub fn spell(pid: i32, text: &str) -> Result<(), String> {
+pub fn spell(pid: impl Fn() -> Result<i32, String>, text: &str) -> Result<(), String> {
     for c in text.to_lowercase().chars() {
         let code = keys::chord(&[c.to_string()]).map_or(0, |c| c.key);
-        key(pid, code, 0, Some(c.encode_utf16(&mut [0; 2])))?;
+        key(pid()?, code, 0, Some(c.encode_utf16(&mut [0; 2])))?;
     }
     Ok(())
 }

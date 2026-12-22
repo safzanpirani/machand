@@ -1,6 +1,7 @@
 //! Accessibility elements: batched reads, actions and notifications.
 
 use super::cf::{CFTypeRef, Cf};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -35,6 +36,7 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> bool;
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXUIElementCreateSystemWide() -> CFTypeRef;
     fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementCopyAttributeValue(el: CFTypeRef, name: CFTypeRef, out: *mut CFTypeRef) -> AXError;
     fn AXUIElementCopyMultipleAttributeValues(
@@ -166,12 +168,16 @@ static FIELD_NAMES: LazyLock<Cf> =
 pub struct Ax(Cf);
 
 impl Ax {
+    /// Only the system-wide element changes the default for child elements returned by AX.
+    pub fn set_default_timeout() {
+        if let Some(system) = unsafe { Cf::owned(AXUIElementCreateSystemWide()) } {
+            Self(system).set_timeout(Duration::from_millis(1_500));
+        }
+    }
+
     pub fn app(pid: i32) -> Self {
         // SAFETY: the create call returns an owned element for any pid.
-        let app = Self(unsafe { Cf::owned(AXUIElementCreateApplication(pid)) }.expect("application element"));
-        // One app that hangs must not hold a request for the default six seconds per read.
-        app.set_timeout(Duration::from_millis(1_500));
-        app
+        Self(unsafe { Cf::owned(AXUIElementCreateApplication(pid)) }.expect("application element"))
     }
 
     pub fn trusted(prompt: bool) -> bool {
@@ -366,20 +372,21 @@ fn rect_of(position: Option<&Cf>, size: Option<&Cf>) -> Option<Rect> {
 }
 
 /// Wakes a waiting request when an app reports that something changed.
-pub struct Watcher {
+pub struct Watcher<'a> {
     /// Keeps the notifications registered.
     _observer: Cf,
     source: Cf,
+    _count: &'a Cell<u64>,
 }
 
 extern "C" fn on_change(_: AXObserverRef, _: CFTypeRef, _: CFTypeRef, count: *mut c_void) {
     // SAFETY: the counter given to `Watcher::new` outlives the watcher, and this runs on its thread.
-    unsafe { *count.cast::<u64>() += 1 };
+    let count = unsafe { &*count.cast::<Cell<u64>>() };
+    count.set(count.get() + 1);
 }
 
-impl Watcher {
-    /// Watch an app from the calling thread. `count` must outlive the watcher.
-    pub unsafe fn new(app: &Ax, count: *mut u64) -> Option<Self> {
+impl<'a> Watcher<'a> {
+    pub fn new(app: &Ax, count: &'a Cell<u64>) -> Option<Self> {
         let mut raw = std::ptr::null();
         check(unsafe { AXObserverCreate(app.pid()?, on_change, &mut raw) }).ok()?;
         let observer = unsafe { Cf::owned(raw) }?;
@@ -401,11 +408,14 @@ impl Watcher {
             "AXExpandedChanged",
         ] {
             let name = Cf::string(name);
-            unsafe { AXObserverAddNotification(observer.raw(), app.0.raw(), name.raw(), count.cast()) };
+            let status = unsafe { AXObserverAddNotification(observer.raw(), app.0.raw(), name.raw(), std::ptr::from_ref(count).cast_mut().cast()) };
+            if check(status) == Err(AxFailure::NoAnswer) {
+                break;
+            }
         }
         let source = unsafe { Cf::borrowed(AXObserverGetRunLoopSource(observer.raw())) }?;
         unsafe { CFRunLoopAddSource(CFRunLoopGetCurrent(), source.raw(), kCFRunLoopDefaultMode) };
-        Some(Self { _observer: observer, source })
+        Some(Self { _observer: observer, source, _count: count })
     }
 
     /// Run this thread's loop until a change arrives or `until` passes.
@@ -415,7 +425,7 @@ impl Watcher {
     }
 }
 
-impl Drop for Watcher {
+impl Drop for Watcher<'_> {
     fn drop(&mut self) {
         unsafe { CFRunLoopRemoveSource(CFRunLoopGetCurrent(), self.source.raw(), kCFRunLoopDefaultMode) };
     }

@@ -10,6 +10,7 @@ mod mac;
 
 use serde_json::{Value, json};
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -105,15 +106,17 @@ fn call(op: Value, out: Option<PathBuf>, deadline_ms: u64) -> ExitCode {
             return ExitCode::from(5);
         }
     };
-    // The daemon bounds its own work; this only stops a client from waiting on a dead one.
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(deadline_ms.max(1)) + Duration::from_secs(2)));
+    let timeout = Some(Duration::from_millis(deadline_ms.clamp(1, 600_000)) + Duration::from_secs(2));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
     let request = json!({"id": 1, "deadline_ms": deadline_ms, "op": op});
     let reply = write_frame(&mut stream, &request, &[]).and_then(|()| read_frame::<_, Value>(&mut stream));
     match reply {
         Ok(Some((reply, body))) => {
             if let Some(out) = out
                 && !body.is_empty()
-                && let Err(e) = std::fs::write(&out, &body)
+                && let Err(e) = std::fs::OpenOptions::new().write(true).truncate(true).create(true).mode(0o600)
+                    .open(&out).and_then(|mut file| std::io::Write::write_all(&mut file, &body))
             {
                 eprintln!("machand: could not write {}: {e}", out.display());
                 return ExitCode::FAILURE;

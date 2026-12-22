@@ -13,9 +13,11 @@ plist="$HOME/Library/LaunchAgents/$label.plist"
 
 mkdir -p "$HOME/Applications" "$HOME/.local/bin" "$HOME/Library/LaunchAgents"
 mkdir -p -m 700 "$support" "$keys"
+chmod 700 "$support" "$keys"
 
 if [ ! -f "$keychain" ]; then
   umask 077
+  trap 'rm -f "$keys/key.pem" "$keys/id.p12" "$keys/cert.cnf"' EXIT
   openssl rand -hex 24 > "$keys/password"
   cat > "$keys/cert.cnf" <<'CNF'
 [req]
@@ -40,6 +42,7 @@ CNF
   security import "$keys/id.p12" -k "$keychain" -P "$(cat "$keys/password")" -T /usr/bin/codesign >/dev/null
   security set-key-partition-list -S apple-tool:,apple: -s -k "$(cat "$keys/password")" "$keychain" >/dev/null
   rm -f "$keys/key.pem" "$keys/id.p12" "$keys/cert.cnf"
+  trap - EXIT
 fi
 security unlock-keychain -p "$(cat "$keys/password")" "$keychain"
 identity=$(security find-identity -p codesigning "$keychain" | sed -n 's/^ *1) \([0-9A-F]\{40\}\).*/\1/p' | head -n 1)

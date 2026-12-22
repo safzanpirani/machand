@@ -81,7 +81,7 @@ impl PartialEq for Cf {
 impl Cf {
     /// Take over a reference from a `Create` or `Copy` call.
     pub unsafe fn owned(raw: CFTypeRef) -> Option<Self> {
-        (!raw.is_null()).then_some(Self(raw))
+        (!raw.is_null()).then(|| Self(raw))
     }
 
     /// Keep a reference somebody else owns.
