@@ -206,6 +206,13 @@ impl Engine {
                 .filter(|w| normal(w) && !w.on_screen && w.layer == 0 && !w.title.is_empty());
             out.extend(hidden.map(|w| info(u64::from(w.id), w.pid, w.app, w.title, w.rect, true, false)));
         }
+        // An app without a window still takes menu commands, such as File > New.
+        for (pid, name) in screen::apps(screen::REGULAR) {
+            if pid != own && !out.iter().any(|w| w.pid == pid as u32) {
+                let title = format!("{name} (no window)");
+                out.push(info(MENU_BAR | pid as u64, pid, name, title, Rect::default(), false, false));
+            }
+        }
         for (pid, name) in self.menu_apps() {
             let title = format!("{name} (menu bar)");
             out.push(info(MENU_BAR | pid as u64, pid, name, title, Rect::default(), false, false));
@@ -220,7 +227,7 @@ impl Engine {
         {
             return apps.clone();
         }
-        let asked: Vec<_> = screen::accessory_apps()
+        let asked: Vec<_> = screen::apps(screen::ACCESSORY)
             .into_iter()
             .map(|(pid, name)| {
                 std::thread::spawn(move || {
@@ -260,7 +267,8 @@ impl Engine {
             if app.attr("AXRole").is_err() {
                 return fail(ErrorCode::NotFound, "that app is no longer running");
             }
-            let title = format!("{name} (menu bar)");
+            let kind = if screen::apps(screen::REGULAR).iter().any(|(p, _)| *p == pid) { "no window" } else { "menu bar" };
+            let title = format!("{name} ({kind})");
             return Ok(Target { hwnd, pid, root: app.clone(), app, name, title, rect: Rect::default() });
         }
         let win = u32::try_from(hwnd)
@@ -1581,15 +1589,16 @@ pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep, request_deadline: Insta
     };
     loop {
         let windows = list();
-        if let Some(w) = windows.iter().find(|w| !known(w) && !w.is_minimized && wanted(w)) {
+        if let Some(w) = windows.iter().find(|w| !known(w) && w.hwnd & MENU_BAR == 0 && !w.is_minimized && wanted(w)) {
             give_back(w.pid);
             return Ok(found(w.clone(), true));
         }
         // A running app may simply show the window it already had.
-        let old = windows.iter().find(|w| known(w) && wanted(w));
-        if start.elapsed() > Duration::from_millis(1_200)
-            && let Some(w) = old
-        {
+        // One that starts in the background may open none until it gets a command.
+        let old = windows.iter().find(|w| known(w) && w.hwnd & MENU_BAR == 0 && wanted(w));
+        let bare = windows.iter().find(|w| w.hwnd & MENU_BAR != 0 && wanted(w));
+        let waited = start.elapsed();
+        if let Some(w) = old.filter(|_| waited > Duration::from_millis(1_200)).or(bare.filter(|_| waited > Duration::from_secs(3))) {
             give_back(w.pid);
             return Ok(found(w.clone(), false));
         }

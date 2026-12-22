@@ -202,7 +202,11 @@ pub fn bundle_url(pid: i32) -> Option<Cf> {
 }
 
 /// Running apps without a Dock icon: the ones that may live in the menu bar only.
-pub fn accessory_apps() -> Vec<(i32, String)> {
+pub const ACCESSORY: isize = 1;
+/// Running apps with a Dock icon and menus of their own.
+pub const REGULAR: isize = 0;
+
+pub fn apps(wanted: isize) -> Vec<(i32, String)> {
     autoreleasepool(|_| {
         let apps: Retained<AnyObject> = unsafe { msg_send![&*workspace(), runningApplications] };
         let n: usize = unsafe { msg_send![&*apps, count] };
@@ -213,7 +217,7 @@ pub fn accessory_apps() -> Vec<(i32, String)> {
                 let name: Option<Retained<AnyObject>> = unsafe { msg_send![&*app, localizedName] };
                 let pid: i32 = unsafe { msg_send![&*app, processIdentifier] };
                 let name = unsafe { Cf::borrowed(Retained::as_ptr(&name?).cast()) }?.as_string()?;
-                (policy == 1).then_some((pid, name))
+                (policy == wanted).then_some((pid, name))
             })
             .collect()
     })

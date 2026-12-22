@@ -11,7 +11,7 @@ both a Mac and a Windows PC.
 - Reads a window as a list of controls, or as a JPEG. A typical window takes 40 to 100 ms.
 - Presses, types, sets values, chooses from lists, moves sliders, scrolls and sends shortcuts to
   windows in the background, and reads the result back before it reports success.
-- Runs menu bar commands without opening the menus.
+- Runs menu bar commands without opening the menus, also in an app that has no window open.
 - Waits for a change with accessibility events.
 
 ## Install
