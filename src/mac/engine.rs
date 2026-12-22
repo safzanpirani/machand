@@ -955,7 +955,7 @@ fn node_of(el: &Ax, f: Fields, index: usize, depth: u16, offscreen: bool, leaf: 
     let role = common_role(&f.role, &f.subrole);
     let mut name = label(&role, &f);
     let raw = f.value.as_ref();
-    let on = raw.and_then(Cf::as_i64);
+    let on = raw.and_then(toggle_value);
     let mut value = raw.and_then(|v| v.as_string().or_else(|| v.as_f64().map(number)));
     let (mut selected, mut toggle_state) = (f.selected, None);
     let mut actions: Vec<String> = Vec::new();
@@ -1186,6 +1186,10 @@ fn type_into(t: &Target, el: &Ax, text: &str) -> Done<&'static str> {
     Err(unconfirmed("the typed text"))
 }
 
+fn toggle_value(value: &Cf) -> Option<i64> {
+    value.as_i64().or_else(|| value.as_bool().map(i64::from))
+}
+
 fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
     let name = format!("{:?}", node.name);
     if node.role == "PopUpButton" {
@@ -1201,10 +1205,16 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
         if !on && kind == "radio button" {
             return fail(ErrorCode::InvalidRequest, "a radio button turns off when another one is turned on");
         }
-        let state = || el.attr("AXValue").ok().and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)));
+        let state = || el.attr("AXValue").ok().as_ref().and_then(toggle_value);
         // A page that is still redrawing gives no state for a moment.
-        wait_for(400, || state().is_some());
-        if state().ok_or_else(|| unconfirmed(&format!("the {kind} state")))? != i64::from(on) {
+        let mut current = None;
+        if !wait_for(400, || {
+            current = state();
+            current.is_some()
+        }) {
+            return Err(unconfirmed(&format!("the {kind} state")));
+        }
+        if current != Some(i64::from(on)) {
             press(t, el, &node.role, &name)?;
             if !wait_for(400, || state() == Some(i64::from(on))) {
                 return Err(unconfirmed(&format!("the {kind} change")));
