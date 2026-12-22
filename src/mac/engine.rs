@@ -898,6 +898,12 @@ fn number(v: f64) -> String {
 }
 
 fn label(role: &str, f: &Fields) -> String {
+    match f.subrole.as_str() {
+        "AXCloseButton" => return "Close window".into(),
+        "AXMinimizeButton" => return "Minimize window".into(),
+        "AXFullScreenButton" | "AXZoomButton" => return "Zoom window".into(),
+        _ => {}
+    }
     let value = || f.value.as_ref().and_then(Cf::as_string).unwrap_or_default();
     let extra = match role {
         "Edit" | "ComboBox" => f.placeholder.clone(),
