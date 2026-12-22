@@ -41,6 +41,7 @@ machand call --op '{"method":"menu","window":{"process":"TextEdit"},"path":["Fil
 - Some system prompts (Touch ID, passwords, consent) accept only a real click.
 - Menu bar items that macOS hides behind its overflow button are not readable.
 - Only windows can be captured, not the whole screen.
+- A locked Mac stays locked: a person has to unlock it. If the display is only asleep, machand wakes it.
 
 ## Credits
 

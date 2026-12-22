@@ -113,7 +113,7 @@ fn own_request(op: &Value, deadline: Instant) -> Option<Done<Value>> {
             Some(Ok(json!({"kind": "permissions", "accessibility": accessibility, "screen_recording": recording, "locked": screen::locked()})))
         }
         "menu" => Some((|| {
-            ready()?;
+            ready(deadline)?;
             let path: Vec<String> = serde_json::from_value(op["path"].clone())
                 .map_err(|_| RpcError::new(ErrorCode::InvalidRequest, r#"menu needs "path": ["File", "New"]"#))?;
             let window: Option<WindowSelector> = serde_json::from_value(op["window"].clone()).unwrap_or(None);
@@ -128,7 +128,10 @@ fn own_request(op: &Value, deadline: Instant) -> Option<Done<Value>> {
 }
 
 /// Refuse early, and say exactly what a person has to do.
-fn ready() -> Done<()> {
+fn ready(deadline: Instant) -> Done<()> {
+    in_time(deadline)?;
+    screen::wake(deadline);
+    in_time(deadline)?;
     if screen::locked() {
         return Err(RpcError::new(ErrorCode::Unsupported, "this Mac is locked, so apps cannot be read or driven")
             .hint("ask the person to unlock it"));
@@ -171,7 +174,7 @@ fn run(op: &RequestOp, others: &mut Vec<WindowMatch>, deadline: Instant) -> Done
         RequestOp::Shutdown => Err(RpcError::new(ErrorCode::Unsupported, "launchd owns this daemon: use launchctl")),
         RequestOp::FocusedRuntimeId => Err(RpcError::new(ErrorCode::InvalidRequest, "not a public request")),
         _ => {
-            ready()?;
+            ready(deadline)?;
             match op {
                 RequestOp::Windows { include_minimized } => {
                     plain(ResponsePayload::Windows { windows: locked_engine().windows(*include_minimized) })

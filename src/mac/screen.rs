@@ -6,8 +6,8 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{Encode, Encoding, class, msg_send};
 use std::ffi::c_void;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
 use winhand_proto::geometry::{DisplayInfo, Rect, VirtualDesktop};
 
 #[repr(C)]
@@ -43,6 +43,7 @@ unsafe extern "C" {
     fn CGGetActiveDisplayList(max: u32, out: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayBounds(id: u32) -> CGRect;
     fn CGMainDisplayID() -> u32;
+    fn CGDisplayIsAsleep(id: u32) -> u32;
     fn CGSessionCopyCurrentDictionary() -> CFTypeRef;
     fn CGImageGetWidth(image: CFTypeRef) -> usize;
     fn CGImageGetHeight(image: CFTypeRef) -> usize;
@@ -57,6 +58,10 @@ unsafe extern "C" {
         info: u32,
     ) -> CFTypeRef;
     fn CGContextDrawImage(context: CFTypeRef, rect: CGRect, image: CFTypeRef);
+}
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOPMAssertionDeclareUserActivity(name: CFTypeRef, kind: i32, id: *mut u32) -> i32;
 }
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
@@ -121,6 +126,31 @@ pub fn locked() -> bool {
         return true;
     };
     session.get("CGSSessionScreenIsLocked").and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// Wake a sleeping display. macOS reports the session as locked while the display sleeps, even
+/// when waking needs no password. A Mac that does need one stays locked.
+pub fn wake(deadline: Instant) {
+    let asleep = || {
+        let main = unsafe { CGMainDisplayID() };
+        main != 0 && unsafe { CGDisplayIsAsleep(main) } != 0
+    };
+    if !asleep() {
+        return;
+    }
+    // IOKit reuses or replaces the previous assertion ID. It expires with the display idle timer.
+    static ACTIVITY: Mutex<u32> = Mutex::new(0);
+    let give_up = deadline.min(Instant::now() + Duration::from_secs(3));
+    {
+        let mut id = ACTIVITY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let name = Cf::string("MacHand is using this Mac");
+        if Instant::now() >= give_up || unsafe { IOPMAssertionDeclareUserActivity(name.raw(), 0, &mut *id) } != 0 {
+            return;
+        }
+    }
+    while Instant::now() < give_up && (asleep() || locked()) {
+        std::thread::sleep(Duration::from_millis(50).min(give_up.saturating_duration_since(Instant::now())));
+    }
 }
 
 pub fn displays() -> (VirtualDesktop, Vec<DisplayInfo>) {
