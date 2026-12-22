@@ -72,6 +72,19 @@ impl Target {
 }
 
 /// What appeared or came forward while a control was pressed.
+/// The window an act opened last, and when.
+static OPENED: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+
+/// Browsers ignore presses on a dialog in its first half second, so that nobody confirms it by accident.
+fn let_settle(hwnd: u64) {
+    let opened = *OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((id, at)) = opened
+        && u64::from(id) == hwnd
+    {
+        std::thread::sleep(Duration::from_millis(650).saturating_sub(at.elapsed()));
+    }
+}
+
 struct Watch {
     pid: i32,
     before: HashSet<u32>,
@@ -91,6 +104,7 @@ impl Watch {
         let new = screen::windows(false)
             .into_iter()
             .find(|w| w.pid == self.pid && !self.before.contains(&w.id) && w.rect.width > 20)?;
+        *OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((new.id, Instant::now()));
         // Menus are drawn in the pop-up layers.
         Some(if new.layer >= 101 {
             "opened a menu".into()
@@ -253,7 +267,11 @@ impl Engine {
         let app = Ax::app(win.pid);
         let listed = app.elements("AXWindows").map_err(read_error)?;
         let focused = ["AXFocusedWindow", "AXMainWindow"].into_iter().filter_map(|a| app.element(a));
+        // Some system prompts list no windows, but answer for what is at a point.
+        let center = win.rect.center();
+        let hit = || app.at(f64::from(center.x), f64::from(center.y))?.element("AXWindow");
         let root = listed.into_iter().chain(focused).find(|w| w.window_id() == Some(win.id));
+        let root = root.or_else(|| hit().filter(|w| w.window_id() == Some(win.id)));
         let Some(root) = root else {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
@@ -357,11 +375,18 @@ impl Engine {
         };
         let web = self.enable_web(&t);
         let mut walked = self.walk(&t, scope)?;
-        if web && scope.traverse_document && self.ledger.latest(req.hwnd).is_none() {
+        let new = self.ledger.latest(req.hwnd).is_none();
+        // Dialogs and pop-ups of a browser hold no page.
+        if web && new && scope.traverse_document && t.root.text("AXSubrole").as_deref() == Some("AXStandardWindow") {
             let until = Instant::now() + PAGE_WAIT;
-            while !walked.2 && is_unbuilt_page(&walked.0, true) && Instant::now() < until {
+            while !walked.2 && lacks_page(&walked.0) && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(150));
                 walked = self.walk(&t, scope)?;
+                if !lacks_page(&walked.0) {
+                    // A page lists its controls a moment before they react.
+                    std::thread::sleep(Duration::from_millis(500));
+                    walked = self.walk(&t, scope)?;
+                }
             }
         }
         let (nodes, elements, truncated) = walked;
@@ -614,8 +639,7 @@ impl Engine {
             }
             ActionKind::SetRangeValue { value } => {
                 let (el, node) = self.locate(t.hwnd, &req.target)?;
-                el.set("AXValue", &Cf::number(*value)).map_err(|e| act_error(e, &node))?;
-                Ok(("ax_value", format!("set {:?} to {value}", node.name)))
+                set_range(t, &el, &node, *value)
             }
             ActionKind::SetValue { value, submit } => {
                 let (el, node) = self.locate(t.hwnd, &req.target)?;
@@ -658,11 +682,13 @@ impl Engine {
                     && let Some(item) = menu_command(&t.app, chord)
                 {
                     let name = item.text("AXTitle").unwrap_or_default();
+                    enable_command(t, &item, &format!("{name:?} ({combo})"))?;
                     let (tier, done) = press(t, &item, "MenuItem", &format!("menu command {name:?} ({combo})"))?;
                     return Ok((tier, done));
                 }
+                take_keyboard(t);
                 let watch = Watch::new(t.pid);
-                input::press_keys(t.pid, chord).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+                input::press_keys(keyboard_pid(t), chord).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
                 Ok(("posted_keys", format!("sent {combo} to {}{}", t.name, watch.report(Duration::from_millis(60)))))
             }
             ActionKind::Scroll { delta_x, delta_y } => {
@@ -821,11 +847,15 @@ impl Engine {
             };
             here = next.clone();
         }
-        if here.flag("AXEnabled") == Some(false) {
-            return fail(ErrorCode::InvalidRequest, format!("{:?} is disabled", path.join(" > ")));
-        }
+        enable_command(&t, &here, &format!("{:?}", path.join(" > ")))?;
         Ok(press(&t, &here, "MenuItem", &format!("menu command {:?}", path.join(" > ")))?.1)
     }
+}
+
+/// Whether a web-based app has yet to list the page its window shows.
+fn lacks_page(nodes: &[UiNode]) -> bool {
+    let page = nodes.iter().position(|n| n.role == "Document");
+    page.is_none_or(|p| nodes.get(p + 1).is_none_or(|next| next.depth <= nodes[p].depth))
 }
 
 /// Rows seldom have a name, and neither do the switches in them: what they mean is the text beside
@@ -993,6 +1023,7 @@ fn press(t: &Target, el: &Ax, role: &str, what: &str) -> Done<(&'static str, Str
     if el.flag("AXEnabled") == Some(false) {
         return fail(ErrorCode::InvalidRequest, format!("{what} is disabled"));
     }
+    let_settle(t.hwnd);
     let watch = Watch::new(t.pid);
     el.set_timeout(PRESS_WAIT);
     let (tier, done, result) = if press_of(role) == Press::Select {
@@ -1063,10 +1094,18 @@ fn focus(el: &Ax) -> Done<()> {
 }
 
 /// Add text at the end of a field and confirm that it arrived.
+/// Whether an element belongs to a web page.
+fn in_page(el: &Ax) -> bool {
+    el.attr("AXDOMClassList").is_ok()
+}
+
 fn type_into(t: &Target, el: &Ax, text: &str) -> Done<&'static str> {
     let secret = el.text("AXSubrole").as_deref() == Some("AXSecureTextField");
     let before = el.text("AXValue");
+    // Editors in web pages accept a new value without telling the page: they need keys.
+    let page_editor = in_page(el) && el.text("AXRole").as_deref() == Some("AXTextArea");
     if let Some(old) = &before
+        && !page_editor
         && !secret
         && el.flag("AXEnabled") != Some(false)
     {
@@ -1078,7 +1117,7 @@ fn type_into(t: &Target, el: &Ax, text: &str) -> Done<&'static str> {
                 if wait_for(400, || el.text("AXValue").is_some_and(|v| v != *old)) {
                     return Ok("ax_insert");
                 }
-                return Err(unconfirmed("the typed text"));
+                // It accepted the insertion and ignored it. Keys may still work.
             }
         }
         if !text.contains(['\n', '\t']) && el.settable("AXValue") && el.set("AXValue", &Cf::string(&want)).is_ok() {
@@ -1092,7 +1131,8 @@ fn type_into(t: &Target, el: &Ax, text: &str) -> Done<&'static str> {
         }
     }
     focus(el)?;
-    input::type_text(t.pid, text).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+    take_keyboard(t);
+    input::type_text(keyboard_pid(t), text, page_editor).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
     if secret || before.is_none() || wait_for(600, || el.text("AXValue") != before) {
         return Ok("posted_keys");
     }
@@ -1115,16 +1155,72 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
         return Err(RpcError::new(ErrorCode::Unsupported, format!("{} {name} takes no value", node.role))
             .hint("type into it, or press it"));
     }
-    let new = match value.parse::<f64>() {
-        Ok(n) if matches!(node.role.as_str(), "Slider" | "Spinner" | "ScrollBar") => Cf::number(n),
-        _ => Cf::string(value),
-    };
-    el.set("AXValue", &new).map_err(|e| act_error(e, node))?;
+    if matches!(node.role.as_str(), "Slider" | "Spinner" | "ScrollBar")
+        && let Ok(n) = value.parse()
+    {
+        return Ok(set_range(t, el, node, n)?.1);
+    }
+    let before = el.text("AXValue");
+    let page_editor = in_page(el) && el.text("AXRole").as_deref() == Some("AXTextArea");
+    if !page_editor {
+        el.set("AXValue", &Cf::string(value)).map_err(|e| act_error(e, node))?;
+    }
     let secret = el.text("AXSubrole").as_deref() == Some("AXSecureTextField");
-    if node.role == "Edit" && !secret && !wait_for(400, || el.text("AXValue").as_deref() == Some(value)) {
+    if node.role == "Edit" && !secret && !wait_for(if page_editor { 0 } else { 400 }, || el.text("AXValue").as_deref() == Some(value)) {
+        // Editors in web pages ignore a new value: replace what they hold by typing over it.
+        if el.text("AXValue") == before && !value.is_empty() {
+            focus(el)?;
+            let _ = el.set_selection(0, before.unwrap_or_default().encode_utf16().count());
+            take_keyboard(t);
+            input::type_text(keyboard_pid(t), value, page_editor).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+            if wait_for(600, || el.text("AXValue").is_some_and(|v| v.trim() == value.trim())) {
+                return Ok(format!("typed over {name}"));
+            }
+        }
         return Err(unconfirmed(&format!("the value of {name}")));
     }
     Ok(format!("set {name}"))
+}
+
+/// Move a slider, and check that it moved: sliders in web pages accept a value and ignore it.
+fn set_range(t: &Target, el: &Ax, node: &UiNode, want: f64) -> Done<(&'static str, String)> {
+    let number = |name: &str| el.attr(name).ok().and_then(|v| v.as_f64());
+    let now = || number("AXValue");
+    let (low, high) = (number("AXMinValue").unwrap_or(0.0), number("AXMaxValue").unwrap_or(100.0));
+    if want < low || want > high {
+        return fail(ErrorCode::InvalidRequest, format!("{:?} goes from {low} to {high}", node.name));
+    }
+    let close = |slack: f64| now().is_some_and(|v| (v - want).abs() <= slack);
+    let fine = (high - low) / 1_000.0;
+    let done = |tier| Ok((tier, format!("set {:?} to {}", node.name, now().unwrap_or(want))));
+    el.set("AXValue", &Cf::number(want)).map_err(|e| act_error(e, node))?;
+    if wait_for(200, || close(fine)) {
+        return done("ax_value");
+    }
+    let rect = el.rect().unwrap_or(node.rect);
+    if !rect.is_empty() && high > low && rect.width > rect.height {
+        // The middle of the knob, which is about as wide as the track is tall, marks the value.
+        let knob = f64::from(rect.height).min(f64::from(rect.width) / 4.0);
+        let along = (want - low) / (high - low) * (f64::from(rect.width) - knob) + knob / 2.0;
+        let at = Point { x: rect.x + along.round() as i32, y: rect.center().y };
+        click(t, at, MouseButton::Left, 1)?;
+        wait_for(300, || close(fine));
+    }
+    for _ in 0..40 {
+        let Some(before) = now().filter(|_| !close(fine)) else { break };
+        let step = if before < want { "AXIncrement" } else { "AXDecrement" };
+        if el.perform(step).is_err() || !wait_for(150, || now() != Some(before)) {
+            break;
+        }
+        // One step past the value: the slider has no closer position on this side.
+        if now().is_some_and(|v| (v - want).abs() >= (before - want).abs()) {
+            break;
+        }
+    }
+    if close((high - low) / 25.0) {
+        return done("posted_click");
+    }
+    Err(unconfirmed(&format!("the value of {:?}, which shows {}", node.name, now().unwrap_or(f64::NAN))))
 }
 
 /// Pick an option of a pop-up button and close its menu again.
@@ -1140,6 +1236,22 @@ fn choose(t: &Target, el: &Ax, name: &str, option: &str) -> Done<String> {
     if el.text("AXValue").as_deref() == Some(option) {
         return Ok(format!("{name} already shows {option:?}"));
     }
+    // A closed list in a web page picks the option whose name is typed. Nothing opens on screen.
+    let shows = || el.text("AXValue").is_some_and(|v| v.trim().eq_ignore_ascii_case(option.trim()));
+    if in_page(el) {
+        focus(el)?;
+        take_keyboard(t);
+        // A page adds keys to what was spelled a moment ago, so a second try starts a new word.
+        for pause in [0, 1_100] {
+            std::thread::sleep(Duration::from_millis(pause));
+            input::spell(keyboard_pid(t), option).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+            if wait_for(350, shows) {
+                return Ok(format!("chose {option:?} in {name}"));
+            }
+        }
+        let now = el.text("AXValue").unwrap_or_default();
+        return fail(ErrorCode::NotFound, format!("{name} has no option {option:?}; it shows {now:?}"));
+    }
     press(t, el, "PopUpButton", name)?;
     let mut options = Vec::new();
     wait_for(800, || {
@@ -1154,6 +1266,9 @@ fn choose(t: &Target, el: &Ax, name: &str, option: &str) -> Done<String> {
         // Never leave a menu open: it takes the person's next key presses.
         for menu in el.elements("AXChildren").unwrap_or_default() {
             let _ = menu.perform("AXCancel");
+        }
+        if options.is_empty() {
+            let _ = input::press_keys(t.pid, keys::Chord { flags: 0, key: 53 });
         }
         let names: Vec<String> = options.iter().map(title).collect();
         return Err(RpcError::new(ErrorCode::NotFound, format!("{name} has no option {option:?}"))
@@ -1173,12 +1288,53 @@ fn submit_field(t: &Target, el: &Ax) -> Done<()> {
     }
     focus(el)?;
     let enter = keys::Chord { flags: 0, key: 36 };
-    input::press_keys(t.pid, enter).map_err(|e| RpcError::new(ErrorCode::Internal, e))
+    take_keyboard(t);
+    input::press_keys(keyboard_pid(t), enter).map_err(|e| RpcError::new(ErrorCode::Internal, e))
 }
 
 // ── menus and windows ───────────────────────────────────────────────────────────────────────
 
-/// The enabled menu command a shortcut stands for.
+/// Whether keys sent to the app reach this window.
+fn has_keyboard(t: &Target) -> bool {
+    t.app.element("AXFocusedWindow").and_then(|w| w.window_id()).is_some_and(|w| u64::from(w) == t.hwnd)
+}
+
+/// Make the window the one that gets keys inside its app, without bringing the app forward.
+fn take_keyboard(t: &Target) {
+    if t.hwnd & MENU_BAR != 0 || has_keyboard(t) || screen::front_pid() == Some(t.pid) {
+        return;
+    }
+    make_key(t);
+    wait_for(300, || has_keyboard(t));
+}
+
+fn make_key(t: &Target) -> bool {
+    let before = t.app.element("AXFocusedWindow").and_then(|w| w.window_id());
+    u32::try_from(t.hwnd).is_ok_and(|window| input::make_key(window, before))
+}
+
+/// The process that gets keys: file pickers and some web views run in one of their own.
+fn keyboard_pid(t: &Target) -> i32 {
+    t.app.element("AXFocusedUIElement").and_then(|e| e.pid()).unwrap_or(t.pid)
+}
+
+/// An app in the background has no active window, so it turns off the commands that act on one.
+fn enable_command(t: &Target, item: &Ax, what: &str) -> Done<()> {
+    let enabled = || item.flag("AXEnabled") != Some(false);
+    if t.hwnd & MENU_BAR == 0 && screen::front_pid() != Some(t.pid) && (!enabled() || !has_keyboard(t)) {
+        make_key(t);
+        wait_for(250, || enabled() && has_keyboard(t));
+        // An app that was never in front takes longer to turn its commands on.
+        wait_for(700, enabled);
+    }
+    if enabled() {
+        return Ok(());
+    }
+    Err(RpcError::new(ErrorCode::Unsupported, format!("the menu command {what} is disabled right now"))
+        .hint("it may need a selection first; some apps enable it only while they are in front (focus the window)"))
+}
+
+/// The menu command a shortcut stands for.
 fn menu_command(app: &Ax, chord: keys::Chord) -> Option<Ax> {
     // Menus describe a shortcut by its character and its modifiers besides Command.
     let extra = i64::from(chord.flags & keys::SHIFT != 0)
@@ -1193,9 +1349,10 @@ fn menu_command(app: &Ax, chord: keys::Chord) -> Option<Ax> {
             let shortcut = child.text("AXMenuItemCmdChar").unwrap_or_default().to_lowercase();
             if !shortcut.is_empty()
                 && keys::chord(&[shortcut]).is_ok_and(|c| c.key == chord.key)
-                && child.attr("AXMenuItemCmdModifiers").ok().and_then(|m| m.as_i64()) == Some(extra)
+                // A plain Command shortcut may have no modifier field at all.
+                && child.attr("AXMenuItemCmdModifiers").ok().and_then(|m| m.as_i64()).unwrap_or(0) == extra
             {
-                return (child.flag("AXEnabled") != Some(false)).then_some(child);
+                return Some(child);
             }
             if depth < 5 {
                 queue.push_back((child, depth + 1));

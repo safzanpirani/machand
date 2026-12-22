@@ -1,0 +1,49 @@
+# machand
+
+A small Mac daemon that lets an agent read and use app windows without taking over the screen.
+The person's front app and mouse pointer stay where they are.
+
+It speaks the [winhand](https://github.com/safzanpirani/winhand) protocol, so one client drives
+both a Mac and a Windows PC.
+
+## What it does
+
+- Reads a window as a list of controls, or as a JPEG. A typical window takes 40 to 100 ms.
+- Presses, types, sets values, chooses from lists, moves sliders, scrolls and sends shortcuts to
+  windows in the background, and reads the result back before it reports success.
+- Runs menu bar commands without opening the menus.
+- Waits for a change with accessibility events.
+
+## Install
+
+```sh
+mbx zigbuild --release --target aarch64-apple-darwin   # or cargo build --release on a Mac
+sh scripts/install.sh path/to/machand
+machand permissions --request
+```
+
+Turn on MacHand under System Settings > Privacy & Security, in both Accessibility and Screen &
+System Audio Recording. `install.sh` signs every build with one certificate that it makes on the
+Mac, so updates keep the permissions.
+
+## Use
+
+```sh
+machand call --op '{"method":"windows"}'
+machand call --op '{"method":"observe","window":{"process":"TextEdit"}}'
+machand call --op '{"method":"menu","window":{"process":"TextEdit"},"path":["File","New"]}'
+```
+
+`machand call --op -` reads the request from stdin. `--out-body FILE` saves a capture.
+
+## Limits
+
+- Some system prompts (Touch ID, passwords, consent) accept only a real click.
+- Menu bar items that macOS hides behind its overflow button are not readable.
+- Only windows can be captured, not the whole screen.
+
+## Credits
+
+How window-server events reach background windows was learned from
+[Cua Driver](https://github.com/trycua/cua) (MIT) and
+[agent-desktop](https://github.com/vercel-labs/agent-desktop) (Apache-2.0).

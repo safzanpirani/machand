@@ -2,7 +2,10 @@
 
 use super::ax::CGPoint;
 use super::cf::{CFTypeRef, Cf};
-use crate::keys::Chord;
+use crate::keys::{self, Chord};
+use objc2::rc::autoreleasepool;
+use objc2::runtime::{AnyClass, AnyObject, Sel};
+use objc2::sel;
 use std::ffi::{c_char, c_void};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -28,27 +31,134 @@ unsafe extern "C" {
 
 type SetField = unsafe extern "C" fn(CFTypeRef, u32, i64);
 type SetWindowLocation = unsafe extern "C" fn(CFTypeRef, CGPoint);
+type PostToPid = unsafe extern "C" fn(i32, CFTypeRef);
+type SetAuthentication = unsafe extern "C" fn(CFTypeRef, *mut AnyObject);
+type MainConnection = unsafe extern "C" fn() -> u32;
+type WindowOwner = unsafe extern "C" fn(u32, u32, *mut u32) -> i32;
+type ConnectionProcess = unsafe extern "C" fn(u32, *mut [u8; 8]) -> i32;
+type PostRecord = unsafe extern "C" fn(*const [u8; 8], *const u8) -> i32;
 
-/// Two private window-server calls. Without them an event cannot name the window it is for.
+/// Private window-server calls: how an event names its window, how a web-based app comes to accept
+/// it, and how a window gets the keyboard inside its own app. What they do was learned from
+/// Cua Driver (MIT) and agent-desktop (Apache-2.0).
+struct Sky {
+    set_field: Option<SetField>,
+    set_window_location: Option<SetWindowLocation>,
+    post: Option<PostToPid>,
+    authenticate: Option<SetAuthentication>,
+    connection: Option<MainConnection>,
+    window_owner: Option<WindowOwner>,
+    connection_process: Option<ConnectionProcess>,
+    post_record: Option<PostRecord>,
+}
+
+fn sky() -> &'static Sky {
+    static SKY: OnceLock<Sky> = OnceLock::new();
+    SKY.get_or_init(|| unsafe {
+        let lib = dlopen(c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight".as_ptr(), 1);
+        // SAFETY (all of them): the types are the signatures of these calls.
+        macro_rules! call {
+            ($name:literal, $kind:ty) => {{
+                let found = if lib.is_null() { lib } else { dlsym(lib, $name.as_ptr()) };
+                (!found.is_null()).then(|| std::mem::transmute::<*mut c_void, $kind>(found))
+            }};
+        }
+        Sky {
+            set_field: call!(c"SLEventSetIntegerValueField", SetField),
+            set_window_location: call!(c"CGEventSetWindowLocation", SetWindowLocation),
+            post: call!(c"SLEventPostToPid", PostToPid),
+            authenticate: call!(c"SLEventSetAuthenticationMessage", SetAuthentication),
+            connection: call!(c"CGSMainConnectionID", MainConnection),
+            window_owner: call!(c"SLSGetWindowOwner", WindowOwner),
+            connection_process: call!(c"SLSGetConnectionPSN", ConnectionProcess),
+            post_record: call!(c"SLPSPostEventRecordTo", PostRecord),
+        }
+    })
+}
+
+/// Without these two an event cannot name the window it is for.
 fn window_calls() -> Result<(SetField, SetWindowLocation), String> {
-    static CALLS: OnceLock<Option<(SetField, SetWindowLocation)>> = OnceLock::new();
-    CALLS
-        .get_or_init(|| unsafe {
-            let lib = dlopen(c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight".as_ptr(), 1);
-            if lib.is_null() {
-                return None;
-            }
-            let set = dlsym(lib, c"SLEventSetIntegerValueField".as_ptr());
-            let at = dlsym(lib, c"CGEventSetWindowLocation".as_ptr());
-            // SAFETY: these are the signatures of the two calls.
-            (!set.is_null() && !at.is_null()).then(|| {
-                (
-                    std::mem::transmute::<*mut c_void, SetField>(set),
-                    std::mem::transmute::<*mut c_void, SetWindowLocation>(at),
-                )
-            })
-        })
+    sky()
+        .set_field
+        .zip(sky().set_window_location)
         .ok_or_else(|| "this macOS version offers no way to send input to one window".into())
+}
+
+/// Hand an event to one app. The window server's own route also reaches web-based and iPad apps,
+/// which ignore events from the public one.
+fn post(pid: i32, event: &Cf) {
+    match sky().post {
+        Some(post) => unsafe { post(pid, event.raw()) },
+        None => unsafe { CGEventPostToPid(pid, event.raw()) },
+    }
+}
+
+/// Web-based apps accept a key event in the background only with this message attached.
+fn authenticate(pid: i32, event: &Cf) {
+    let Some(set) = sky().authenticate else { return };
+    let Some(class) = AnyClass::get(c"SLSEventAuthenticationMessage") else { return };
+    let make = sel!(messageWithEventRecord:pid:version:);
+    if class.class_method(make).is_none() {
+        return;
+    }
+    autoreleasepool(|_| unsafe {
+        // The event keeps a pointer to its record after its 16-byte header and a 32-bit field.
+        let record: *mut c_void = event.raw().cast::<u8>().add(24).cast::<*mut c_void>().read();
+        if record.is_null() {
+            return;
+        }
+        let send: unsafe extern "C" fn(*const AnyClass, Sel, *mut c_void, i32, u32) -> *mut AnyObject =
+            std::mem::transmute(objc2::ffi::objc_msgSend as *const c_void);
+        let message = send(class, make, record, pid, 0);
+        if !message.is_null() {
+            set(event.raw(), message);
+        }
+    });
+}
+
+/// Give a window the keyboard inside its own app. The app the person is using stays in front.
+/// The caller checks whether the app took it.
+pub fn make_key(window: u32, before: Option<u32>) -> bool {
+    let sky = sky();
+    let (Some(connection), Some(owner), Some(process), Some(send)) =
+        (sky.connection, sky.window_owner, sky.connection_process, sky.post_record)
+    else {
+        return false;
+    };
+    let mut id = 0;
+    let mut serial = [0u8; 8];
+    unsafe {
+        if owner(connection(), window, &raw mut id) != 0 || process(id, &raw mut serial) != 0 {
+            return false;
+        }
+    }
+    let record = |kind: u8, window: u32| {
+        let mut r = [0u8; 0xF8];
+        r[0x04] = 0xF8;
+        r[0x08] = kind;
+        r[0x3C..0x40].copy_from_slice(&window.to_le_bytes());
+        r
+    };
+    let post = |r: &[u8; 0xF8]| unsafe { send(&raw const serial, r.as_ptr()) } == 0;
+    // Kind 13 tells an app it became active (1) or inactive (2) with this window.
+    if let Some(before) = before.filter(|b| *b != window) {
+        let mut leave = record(13, before);
+        leave[0x8A] = 2;
+        post(&leave);
+        pause(40);
+    }
+    let mut enter = record(13, window);
+    enter[0x8A] = 1;
+    let mut sent = post(&enter);
+    pause(40);
+    // A press and release that only make the window key.
+    for kind in [1, 2] {
+        let mut press = record(kind, window);
+        press[0x3A] = 0x10;
+        press[0x20..0x30].fill(0xFF);
+        sent &= post(&press);
+    }
+    sent
 }
 
 /// Where an event goes.
@@ -86,7 +196,7 @@ pub fn click(spot: Spot, button: MouseButton, count: u8) -> Result<(), String> {
         MouseButton::Right => (3, 4, 1),
         MouseButton::Middle => (25, 26, 2),
     };
-    let post = |kind: u32, clicks: i64| -> Result<(), String> {
+    let send = |kind: u32, clicks: i64| -> Result<(), String> {
         let event = unsafe { Cf::owned(CGEventCreateMouseEvent(std::ptr::null(), kind, spot.screen, number)) }
             .ok_or("could not create a mouse event")?;
         unsafe {
@@ -95,15 +205,15 @@ pub fn click(spot: Spot, button: MouseButton, count: u8) -> Result<(), String> {
             calls.0(event.raw(), 7, 3);
         }
         spot.address(&event, calls);
-        unsafe { CGEventPostToPid(spot.pid, event.raw()) };
+        post(spot.pid, &event);
         Ok(())
     };
-    post(5, 0)?;
+    send(5, 0)?;
     pause(15);
     for n in 1..=i64::from(count.clamp(1, 3)) {
-        post(down, n)?;
+        send(down, n)?;
         pause(20);
-        post(up, n)?;
+        send(up, n)?;
         pause(20);
     }
     Ok(())
@@ -116,7 +226,7 @@ pub fn scroll(spot: Spot, dx: i32, dy: i32) -> Result<(), String> {
         .ok_or("could not create a scroll event")?;
     unsafe { CGEventSetLocation(event.raw(), spot.screen) };
     spot.address(&event, calls);
-    unsafe { CGEventPostToPid(spot.pid, event.raw()) };
+    post(spot.pid, &event);
     Ok(())
 }
 
@@ -129,8 +239,9 @@ fn key(pid: i32, code: u16, flags: u64, text: Option<&[u16]>) -> Result<(), Stri
             if let Some(text) = text {
                 CGEventKeyboardSetUnicodeString(event.raw(), text.len(), text.as_ptr());
             }
-            CGEventPostToPid(pid, event.raw());
         }
+        authenticate(pid, &event);
+        post(pid, &event);
         pause(4);
     }
     Ok(())
@@ -140,13 +251,14 @@ pub fn press_keys(pid: i32, chord: Chord) -> Result<(), String> {
     key(pid, chord.key, chord.flags, None)
 }
 
-/// Type text into whatever holds the keyboard inside the app.
-pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
+/// Type text into whatever holds the keyboard inside the app. With `soft_breaks` a new line is
+/// Shift+Return, because Return alone sends the message in most web editors.
+pub fn type_text(pid: i32, text: &str, soft_breaks: bool) -> Result<(), String> {
     const RETURN: u16 = 36;
     const TAB: u16 = 48;
     for (n, line) in text.replace("\r\n", "\n").split('\n').enumerate() {
         if n > 0 {
-            key(pid, RETURN, 0, None)?;
+            key(pid, RETURN, if soft_breaks { keys::SHIFT } else { 0 }, None)?;
         }
         for (m, part) in line.split('\t').enumerate() {
             if m > 0 {
@@ -165,6 +277,15 @@ pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
                 key(pid, 0, 0, Some(&chunk))?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Press one key per character, as lists do that jump to the option being spelled.
+pub fn spell(pid: i32, text: &str) -> Result<(), String> {
+    for c in text.to_lowercase().chars() {
+        let code = keys::chord(&[c.to_string()]).map_or(0, |c| c.key);
+        key(pid, code, 0, Some(c.encode_utf16(&mut [0; 2])))?;
     }
     Ok(())
 }

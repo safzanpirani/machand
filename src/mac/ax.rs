@@ -261,7 +261,11 @@ impl Ax {
 
     /// Put the caret at `location` (in UTF-16 units) with nothing selected.
     pub fn set_caret(&self, location: usize) -> Result<(), AxFailure> {
-        let range = CFRange { location: location as isize, length: 0 };
+        self.set_selection(location, 0)
+    }
+
+    pub fn set_selection(&self, location: usize, length: usize) -> Result<(), AxFailure> {
+        let range = CFRange { location: location as isize, length: length as isize };
         self.set_struct("AXSelectedTextRange", VALUE_RANGE, (&raw const range).cast())
     }
 
