@@ -1610,7 +1610,11 @@ fn window_state(t: &Target, state: WindowStateOp) -> Done<(&'static str, String)
         WindowStateOp::Minimize => t.root.set("AXMinimized", &Cf::bool(true)).map_err(refuse)?,
         WindowStateOp::Restore => t.root.set("AXMinimized", &Cf::bool(false)).map_err(refuse)?,
         WindowStateOp::Maximize => button("AXZoomButton")?,
-        WindowStateOp::Close => button("AXCloseButton")?,
+        // An app that ends with its last window can be gone before it answers.
+        WindowStateOp::Close => match button("AXCloseButton") {
+            Err(_) if u32::try_from(t.hwnd).is_ok_and(|id| wait_for(1_000, || screen::window(id).is_none())) => {}
+            done => done?,
+        },
     }
     Ok(("window_state", format!("window {state:?}")))
 }
