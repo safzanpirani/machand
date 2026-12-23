@@ -1,0 +1,37 @@
+# A version tag builds the files of a release and puts them into a draft. A person publishes it.
+name: release
+on:
+  push:
+    tags: ["v*"]
+    branches: [readme-family]
+  workflow_dispatch:
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Pack
+        run: |
+          mkdir machand
+          lipo -create -output machand/machand target/*-apple-darwin/release/machand
+          cp scripts/install.sh LICENSE-APACHE LICENSE-MIT THIRD-PARTY-NOTICES.txt machand/
+          tar czf machand-macos.tar.gz machand
+          shasum -a 256 machand-macos.tar.gz | tee machand-macos.tar.gz.sha256
+      - name: Install from the archive
+        run: |
+          mkdir try && tar xzf machand-macos.tar.gz -C try && cd try/machand
+          sh install.sh machand
+      - uses: actions/upload-artifact@v5
+        with:
+          name: release
+          path: machand-macos.tar.gz*
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes machand-macos.tar.gz machand-macos.tar.gz.sha256
+        env:
+          GH_TOKEN: ${{ github.token }}
