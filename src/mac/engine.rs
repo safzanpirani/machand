@@ -737,7 +737,17 @@ impl Engine {
                 }
                 let (el, what) = if no_element {
                     take_keyboard(t)?;
-                    let el = t.app.element("AXFocusedUIElement").ok_or_else(|| {
+                    let focused = || t.app.element("AXFocusedUIElement");
+                    let mut el = focused();
+                    // A name box opens a moment after the command for it. Until then its list has the keyboard.
+                    let in_list = |el: &Ax| matches!(el.text("AXRole").as_deref(), Some("AXOutline" | "AXList" | "AXTable" | "AXBrowser"));
+                    if el.as_ref().is_some_and(in_list) {
+                        wait_for(600, || {
+                            el = focused();
+                            !el.as_ref().is_some_and(in_list)
+                        });
+                    }
+                    let el = el.ok_or_else(|| {
                         RpcError::new(ErrorCode::FocusNotVerified, "nothing in this app has the keyboard; nothing was typed")
                             .hint("name the field by label, element token or role")
                     })?;
