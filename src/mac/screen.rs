@@ -5,8 +5,8 @@ use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{Encode, Encoding, class, msg_send};
-use std::ffi::c_void;
-use std::sync::{Mutex, mpsc};
+use std::ffi::{c_char, c_void};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use winhand_proto::geometry::{DisplayInfo, Rect, VirtualDesktop};
 
@@ -58,6 +58,9 @@ unsafe extern "C" {
         info: u32,
     ) -> CFTypeRef;
     fn CGContextDrawImage(context: CFTypeRef, rect: CGRect, image: CFTypeRef);
+}
+unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
 }
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
@@ -189,8 +192,26 @@ fn workspace() -> Retained<AnyObject> {
     unsafe { msg_send![class!(NSWorkspace), sharedWorkspace] }
 }
 
-/// The app the person is using.
+/// The app the person is using, asked from the system each time. NSWorkspace learns of a switch
+/// through a notification, which a background process may get late or never.
 pub fn front_pid() -> Option<i32> {
+    type Front = unsafe extern "C" fn(*mut [u32; 2]) -> i32;
+    type Pid = unsafe extern "C" fn(*const [u32; 2], *mut i32) -> i32;
+    static CALLS: OnceLock<Option<(Front, Pid)>> = OnceLock::new();
+    // Both are deprecated, so they are looked up instead of linked.
+    let calls = CALLS.get_or_init(|| unsafe {
+        let everywhere = std::ptr::without_provenance_mut(usize::MAX - 1);
+        let (front, pid) = (dlsym(everywhere, c"GetFrontProcess".as_ptr()), dlsym(everywhere, c"GetProcessPID".as_ptr()));
+        // SAFETY: these are the signatures of the two calls.
+        (!front.is_null() && !pid.is_null())
+            .then(|| (std::mem::transmute::<*mut c_void, Front>(front), std::mem::transmute::<*mut c_void, Pid>(pid)))
+    });
+    if let Some((front, process)) = calls {
+        let (mut serial, mut pid) = ([0u32; 2], 0);
+        if unsafe { front(&raw mut serial) == 0 && process(&raw const serial, &raw mut pid) == 0 } && pid > 0 {
+            return Some(pid);
+        }
+    }
     autoreleasepool(|_| {
         let app: Option<Retained<AnyObject>> = unsafe { msg_send![&*workspace(), frontmostApplication] };
         app.map(|a| unsafe { msg_send![&*a, processIdentifier] })
@@ -364,7 +385,7 @@ fn rgba(image: &Cf) -> Result<Image, String> {
     Ok(Image { width: width as u32, height: height as u32, rgba: data })
 }
 
-/// Run the app's main loop: without it the system never tells this process which app is in front.
+/// Run the app's main loop. The system's calls for apps and keyboard layouts need it.
 pub fn run_app() -> ! {
     unsafe {
         let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
