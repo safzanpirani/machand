@@ -64,8 +64,24 @@ pub const SECURE: &str = "AXSecureTextField";
 /// What a field that takes text is: its subrole, else its own role. `None` when the app did not say, so that a client
 /// can treat it as a field for passwords.
 pub fn field_class(role: &str, own: &str, subrole: Option<&str>) -> Option<String> {
+    if own == SECURE {
+        return Some(SECURE.into());
+    }
     let subrole = subrole.filter(|_| matches!(role, "Edit" | "ComboBox"))?;
     Some(if subrole.is_empty() { own } else { subrole }.to_string())
+}
+
+/// Redact before row naming and compact rendering, including for clients that ignore class_name.
+pub fn protect_field(role: &str, class: &mut Option<String>, value: &mut Option<String>, secure_input: bool) {
+    if !matches!(role, "Edit" | "ComboBox") {
+        return;
+    }
+    if secure_input {
+        *class = Some(SECURE.into());
+    }
+    if class.is_none() || class.as_deref() == Some(SECURE) {
+        *value = None;
+    }
 }
 
 #[cfg(test)]
@@ -96,5 +112,26 @@ mod tests {
         assert_eq!(field_class("Edit", "AXTextArea", Some("")).as_deref(), Some("AXTextArea"));
         assert_eq!(field_class("Edit", "AXTextField", None), None);
         assert_eq!(field_class("Button", "AXButton", Some("")), None);
+    }
+
+    #[test]
+    fn only_a_judged_non_secure_field_can_supply_a_value_or_row_name() {
+        for (own, subrole, secure_input, visible) in [
+            (SECURE, Some("AXSearchField"), false, false),
+            ("AXTextField", Some(SECURE), false, false),
+            ("AXComboBox", None, false, false),
+            ("AXTextArea", Some(""), true, false),
+            ("AXTextField", None, true, false),
+            ("AXTextField", Some(""), false, true),
+        ] {
+            let role = common_role(own, subrole.unwrap_or_default());
+            let mut class = field_class(&role, own, subrole);
+            let mut value = Some("example".to_string());
+            protect_field(&role, &mut class, &mut value, secure_input);
+            assert_eq!(value.is_some(), visible);
+            if secure_input || own == SECURE {
+                assert_eq!(class.as_deref(), Some(SECURE));
+            }
+        }
     }
 }

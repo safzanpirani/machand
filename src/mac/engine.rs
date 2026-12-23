@@ -413,10 +413,9 @@ impl Engine {
             };
             let mut node = node_of(&el, fields, nodes.len(), depth, offscreen, children.is_empty(), &mut probes);
             node.focused = keyboard.as_ref() == Some(&el);
-            // While secure input is on, someone types a password, and that goes to the field with the keyboard.
-            if node.focused && node.class_name.is_some() && input::secure() {
-                node.class_name = Some(roles::SECURE.into());
-            }
+            // Without a keyboard owner, no field can be ruled out while secure input is on.
+            let secure = (node.focused || keyboard.is_none()) && matches!(node.role.as_str(), "Edit" | "ComboBox") && input::secure();
+            roles::protect_field(&node.role, &mut node.class_name, &mut node.value, secure);
             if listed && matches!(node.role.as_str(), "Group" | "Cell" | "Custom" | "Image") {
                 node.role = "ListItem".into();
                 node.actions = vec!["select".into()];
