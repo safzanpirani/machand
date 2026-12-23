@@ -24,3 +24,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+What the private window-server calls in src/mac/input.rs do was also learned from agent-desktop
+(https://github.com/vercel-labs/agent-desktop), licensed under the Apache License, Version 2.0. The
+text of that licence is in LICENSE-APACHE.

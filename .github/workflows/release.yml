@@ -21,6 +21,7 @@ jobs:
           mkdir machand
           lipo -create -output machand/machand target/*-apple-darwin/release/machand
           cp scripts/install.sh LICENSE-APACHE LICENSE-MIT THIRD-PARTY-NOTICES.txt machand/
+          sh scripts/licenses.sh aarch64-apple-darwin > machand/CRATE-LICENSES.txt
           tar czf machand-macos.tar.gz machand
           shasum -a 256 machand-macos.tar.gz | tee machand-macos.tar.gz.sha256
       - name: Install from the archive

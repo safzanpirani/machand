@@ -35,3 +35,9 @@ jobs:
       - run: sh scripts/install.sh target/release/machand
       - run: ~/.local/bin/machand call --op '{"method":"ping"}'
       - run: swiftc -o /tmp/packing-list examples/packing-list.swift
+      # Remove it the way the README says.
+      - run: |
+          launchctl bootout gui/$(id -u)/dev.safzan.machand
+          rm -rf ~/Applications/MacHand.app ~/Library/LaunchAgents/dev.safzan.machand.plist \
+            ~/Library/Application\ Support/MacHand ~/.local/bin/machand
+          ! pgrep -x machand
