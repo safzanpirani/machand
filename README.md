@@ -2,15 +2,12 @@
 
 machand lets an AI agent read and use the windows of a Mac in the background, while you go on working in the window in front.
 
-machand, winhand and droidhand are one family. They take the same kind of request, so an agent that has learned one can use the others.
+machand and winhand are one family. They take the same kind of request, so an agent that has learned one can use the other.
 
 | | System and language | What differs |
 |---|---|---|
 | [machand](https://github.com/safzanpirani/machand) | macOS, Rust | Works in the background, typing and menu commands included. |
 | [winhand](https://github.com/safzanpirani/winhand) | Windows 10 and 11, Rust | Reads and presses in the background. Typing mostly needs the window in front. |
-| [droidhand](https://github.com/safzanpirani/droidhand) | Android 16 or later, Rust and Java | Works on the screen in front, through adb. Installs nothing. |
-
-The [protocol page](https://github.com/safzanpirani/winhand/blob/main/docs/protocol.md) lists every request and where the three differ.
 
 ## What an agent sees and does
 
@@ -124,6 +121,8 @@ Your mouse pointer never moves, your clipboard is not used, and the app in front
 ## Permissions and safety
 
 Accessibility and Screen Recording together let machand read and use every app of your account. macOS gives them to MacHand alone, but any program that runs under your user can send requests to it. The daemon opens no network port. It listens on a socket file that only your user can open, and it checks the user of each connection.
+
+Every text field in a reading says what it is, in `class_name`. `AXSecureTextField` is a field for passwords; its value is never in an answer. While a program has the system's secure input on, the field with the keyboard counts as one too, or every field when none says that it has the keyboard. A field without `class_name` could not be judged, and its value is held back as well.
 
 There is no list of forbidden apps and no question before a step such as "Send" or "Delete". Whoever sends the requests decides that. To take the permission away, turn MacHand off in System Settings.
 
