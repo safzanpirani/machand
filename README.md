@@ -16,6 +16,8 @@ both a Mac and a Windows PC.
   not when the person has just clicked or pressed a modifier key, as in Command-Tab.
 - Runs menu bar commands without opening the menus, also in an app that has no window open.
 - Waits for a change with accessibility events.
+- Says of every text field what it is, in `class_name`: `AXSecureTextField` for passwords, and also for the
+  field with the keyboard while the system's secure input is on. A field without it could not be judged.
 
 ## Install
 

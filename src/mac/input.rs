@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn TISCopyCurrentKeyboardLayoutInputSource() -> CFTypeRef;
     fn TISGetInputSourceProperty(source: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
     fn LMGetKbdType() -> u8;
+    fn IsSecureEventInputEnabled() -> u8;
     fn UCKeyTranslate(
         layout: *const c_void,
         key: u16,
@@ -370,6 +371,11 @@ pub fn spell(pid: impl Fn() -> Result<i32, String>, text: &str) -> Result<(), St
         key(pid()?, code, 0, Some(c.encode_utf16(&mut [0; 2])))?;
     }
     Ok(())
+}
+
+/// Whether an app has asked the system to keep typed keys to itself, as password fields do.
+pub fn secure() -> bool {
+    unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
 /// Whether the person clicked, or pressed a modifier as Command-Tab does, within `within`.

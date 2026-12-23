@@ -58,6 +58,16 @@ pub fn opens_menu(role: &str) -> bool {
     matches!(role, "PopUpButton" | "MenuButton" | "MenuItem")
 }
 
+/// The class of a field for passwords. Clients keep its value to themselves.
+pub const SECURE: &str = "AXSecureTextField";
+
+/// What a field that takes text is: its subrole, else its own role. `None` when the app did not say, so that a client
+/// can treat it as a field for passwords.
+pub fn field_class(role: &str, own: &str, subrole: Option<&str>) -> Option<String> {
+    let subrole = subrole.filter(|_| matches!(role, "Edit" | "ComboBox"))?;
+    Some(if subrole.is_empty() { own } else { subrole }.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,5 +88,13 @@ mod tests {
         assert_eq!(press_of("Cell"), Press::Parent);
         assert_eq!(press_of("Edit"), Press::None);
         assert_eq!(press_of("Document"), Press::None);
+    }
+
+    #[test]
+    fn a_field_that_was_not_judged_has_no_class() {
+        assert_eq!(field_class("Edit", "AXTextField", Some(SECURE)).as_deref(), Some(SECURE));
+        assert_eq!(field_class("Edit", "AXTextArea", Some("")).as_deref(), Some("AXTextArea"));
+        assert_eq!(field_class("Edit", "AXTextField", None), None);
+        assert_eq!(field_class("Button", "AXButton", Some("")), None);
     }
 }

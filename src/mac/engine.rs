@@ -4,7 +4,7 @@ use super::ax::{Ax, AxFailure, CGPoint, Fields, Watcher};
 use super::cf::Cf;
 use super::{input, screen};
 use crate::{front, keys};
-use crate::roles::{Press, common_role, opens_menu, press_of};
+use crate::roles::{self, Press, common_role, opens_menu, press_of};
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::process::Command;
@@ -413,6 +413,10 @@ impl Engine {
             };
             let mut node = node_of(&el, fields, nodes.len(), depth, offscreen, children.is_empty(), &mut probes);
             node.focused = keyboard.as_ref() == Some(&el);
+            // While secure input is on, someone types a password, and that goes to the field with the keyboard.
+            if node.focused && node.class_name.is_some() && input::secure() {
+                node.class_name = Some(roles::SECURE.into());
+            }
             if listed && matches!(node.role.as_str(), "Group" | "Cell" | "Custom" | "Image") {
                 node.role = "ListItem".into();
                 node.actions = vec!["select".into()];
@@ -1039,6 +1043,7 @@ fn node_of(el: &Ax, f: Fields, index: usize, depth: u16, offscreen: bool, leaf: 
     let role = common_role(&f.role, &f.subrole);
     let mut name = label(&role, &f);
     let raw = f.value.as_ref();
+    let class_name = roles::field_class(&role, &f.role, f.judged.then_some(f.subrole.as_str()));
     let on = raw.and_then(toggle_value);
     let mut value = raw.and_then(|v| v.as_string().or_else(|| v.as_f64().map(number)));
     let (mut selected, mut toggle_state) = (f.selected, None);
@@ -1092,7 +1097,7 @@ fn node_of(el: &Ax, f: Fields, index: usize, depth: u16, offscreen: bool, leaf: 
         name,
         value: value.filter(|v| !v.is_empty()),
         automation_id: f.identifier,
-        class_name: None,
+        class_name,
         framework_id: None,
         runtime_id: vec![el.identity()],
         rect: f.rect.unwrap_or_default(),

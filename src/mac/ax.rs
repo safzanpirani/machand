@@ -85,6 +85,10 @@ unsafe extern "C" {
 const VALUE_POINT: u32 = 1;
 const VALUE_SIZE: u32 = 2;
 const VALUE_RANGE: u32 = 4;
+const VALUE_ERROR: u32 = 5;
+/// kAXErrorNoValue and kAXErrorAttributeUnsupported: the element has nothing there, which is an answer.
+const NO_VALUE: i32 = -25212;
+const NO_ATTRIBUTE: i32 = -25205;
 
 /// Why an accessibility call failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +128,8 @@ fn check(code: AXError) -> Result<(), AxFailure> {
 pub struct Fields {
     pub role: String,
     pub subrole: String,
+    /// Whether the element said what its subrole is, or that it has none.
+    pub judged: bool,
     pub title: String,
     pub description: String,
     pub value: Option<Cf>,
@@ -334,9 +340,14 @@ impl Ax {
             Some(v.as_array()?.into_iter().filter_map(Self::from_cf).collect())
         };
         // Missing attributes come back as an error value, which none of the readers accept.
+        let judged;
         let mut fields = Fields {
             role: text(next()),
-            subrole: text(next()),
+            subrole: {
+                let value = next();
+                judged = value.as_string().is_some() || matches!(error_of(&value), Some(NO_VALUE | NO_ATTRIBUTE));
+                text(value)
+            },
             title: text(next()),
             description: text(next()),
             value: Some(next()),
@@ -349,6 +360,7 @@ impl Ax {
         fields.rect = rect_of(Some(&position), Some(&size));
         fields.children = list(next()).unwrap_or_default();
         fields.visible_rows = list(next());
+        fields.judged = judged;
         fields.identifier = next().as_string().filter(|s| !s.is_empty());
         fields.placeholder = text(next());
         fields.help = text(next());
@@ -357,6 +369,14 @@ impl Ax {
         fields.expanded = expanded.or(disclosing);
         Ok(fields)
     }
+}
+
+/// The error that stands in a list of values for an attribute that could not be read.
+fn error_of(value: &Cf) -> Option<i32> {
+    let mut code = 0i32;
+    (value.type_id() == unsafe { AXValueGetTypeID() }
+        && unsafe { AXValueGetValue(value.raw(), VALUE_ERROR, (&raw mut code).cast()) })
+    .then_some(code)
 }
 
 fn rect_of(position: Option<&Cf>, size: Option<&Cf>) -> Option<Rect> {
