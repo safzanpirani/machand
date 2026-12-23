@@ -19,8 +19,9 @@ use winhand_proto::tree::*;
 const MENU_BAR: u64 = 1 << 32;
 /// How long a press waits for its app. A handler that opens a menu or dialog often never returns.
 const PRESS_WAIT: Duration = Duration::from_millis(1_500);
-/// How long a page that was never read before may take to build its accessibility tree.
-const PAGE_WAIT: Duration = Duration::from_millis(3_000);
+/// How long a page that was never read before may take to build its accessibility tree. Meanwhile a
+/// checkbox has no state and a slider no range.
+const PAGE_WAIT: u64 = 3_000;
 /// Browsers that build web accessibility only after `AXEnhancedUserInterface` is set.
 const BROWSERS: [&str; 9] = [
     "Google Chrome", "Chromium", "Brave Browser", "Microsoft Edge", "Arc", "Vivaldi", "Opera",
@@ -389,7 +390,7 @@ impl Engine {
         let new = self.ledger.latest(req.hwnd).is_none();
         // Dialogs and pop-ups of a browser hold no page.
         if web && new && scope.traverse_document && t.root.text("AXSubrole").as_deref() == Some("AXStandardWindow") {
-            let until = Instant::now() + PAGE_WAIT;
+            let until = Instant::now() + Duration::from_millis(PAGE_WAIT);
             while !walked.2 && lacks_page(&walked.0) && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(150));
                 walked = self.walk(&t, scope)?;
@@ -1206,9 +1207,8 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
             return fail(ErrorCode::InvalidRequest, "a radio button turns off when another one is turned on");
         }
         let state = || el.attr("AXValue").ok().as_ref().and_then(toggle_value);
-        // A page that is still redrawing gives no state for a moment.
         let mut current = None;
-        if !wait_for(400, || {
+        if !wait_for(PAGE_WAIT, || {
             current = state();
             current.is_some()
         }) {
@@ -1257,7 +1257,9 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
 fn set_range(t: &Target, el: &Ax, node: &UiNode, want: f64) -> Done<(&'static str, String)> {
     let number = |name: &str| el.attr(name).ok().and_then(|v| v.as_f64());
     let now = || number("AXValue");
-    let (low, high) = (number("AXMinValue").unwrap_or(0.0), number("AXMaxValue").unwrap_or(100.0));
+    let range = || (number("AXMinValue").unwrap_or(0.0), number("AXMaxValue").unwrap_or(100.0));
+    wait_for(PAGE_WAIT, || range().0 < range().1);
+    let (low, high) = range();
     if want < low || want > high {
         return fail(ErrorCode::InvalidRequest, format!("{:?} goes from {low} to {high}", node.name));
     }
