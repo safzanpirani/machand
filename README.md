@@ -2,12 +2,15 @@
 
 machand lets an AI agent read and use the windows of a Mac in the background, while you go on working in the window in front.
 
-machand and winhand are one family. They take the same kind of request, so an agent that has learned one can use the other.
+machand, winhand and droidhand are one family. They take the same kind of request, so an agent that has learned one can use the others.
 
 | | System and language | What differs |
 |---|---|---|
 | [machand](https://github.com/safzanpirani/machand) | macOS, Rust | Works in the background, typing and menu commands included. |
 | [winhand](https://github.com/safzanpirani/winhand) | Windows 10 and 11, Rust | Reads and presses in the background. Typing mostly needs the window in front. |
+| [droidhand](https://github.com/safzanpirani/droidhand) | Android 16 or later, Rust and Java | Works on the screen in front, through adb. Installs nothing. |
+
+The [protocol page](https://github.com/safzanpirani/winhand/blob/main/docs/protocol.md) lists every request and where the three differ.
 
 ## What an agent sees and does
 
