@@ -1219,6 +1219,13 @@ fn in_page(el: &Ax) -> bool {
     el.attr("AXDOMClassList").is_ok()
 }
 
+/// Text fields take text in chunks; any other control hears one key per character. A selected range
+/// alone does not make a text field: web pages give one to every element.
+fn typing_for(el: &Ax) -> keys::Typing {
+    let role = el.text("AXRole").unwrap_or_default();
+    keys::typing(&role, el.attr("AXSelectedTextRange").is_ok())
+}
+
 fn type_into(t: &Target, el: &Ax, text: &str) -> Done<&'static str> {
     let secret = el.text("AXSubrole").as_deref() == Some("AXSecureTextField");
     let before = el.text("AXValue");
@@ -1251,8 +1258,10 @@ fn type_into(t: &Target, el: &Ax, text: &str) -> Done<&'static str> {
     }
     focus(el)?;
     take_keyboard(t)?;
-    input::type_text(|| typing_pid(t, el), text, page_editor).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
-    if secret || before.is_none() || wait_for(600, || el.text("AXValue").is_some_and(|v| Some(&v) != before.as_ref())) {
+    let typing = typing_for(el);
+    input::type_text(|| typing_pid(t, el), text, page_editor, typing).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+    // Only a text field shows what was typed.
+    if secret || typing == keys::Typing::Keys || before.is_none() || wait_for(600, || el.text("AXValue").is_some_and(|v| Some(&v) != before.as_ref())) {
         return Ok("posted_keys");
     }
     Err(unconfirmed("the typed text"))
@@ -1314,7 +1323,7 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
             focus(el)?;
             el.set_selection(0, old.encode_utf16().count()).map_err(|e| act_error(e, node))?;
             take_keyboard(t)?;
-            input::type_text(|| typing_pid(t, el), value, page_editor).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+            input::type_text(|| typing_pid(t, el), value, page_editor, typing_for(el)).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
             if wait_for(600, || el.text("AXValue").as_deref() == Some(value)) {
                 return Ok(format!("typed over {name}"));
             }

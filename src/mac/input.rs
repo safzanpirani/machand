@@ -2,12 +2,13 @@
 
 use super::ax::CGPoint;
 use super::cf::{CFTypeRef, Cf};
-use crate::keys::{self, Chord};
+use crate::keys::{self, Chord, Typing};
 use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::sel;
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 use winhand_proto::protocol::MouseButton;
 
@@ -24,7 +25,30 @@ unsafe extern "C" {
     fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
 }
 
+#[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> CFTypeRef;
+    fn TISGetInputSourceProperty(source: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        layout: *const c_void,
+        key: u16,
+        action: u16,
+        modifiers: u32,
+        keyboard: u32,
+        options: u32,
+        dead: *mut u32,
+        max: usize,
+        len: *mut usize,
+        out: *mut u16,
+    ) -> i32;
+    fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8;
+    static kTISPropertyUnicodeKeyLayoutData: CFTypeRef;
+}
+
+unsafe extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
     fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
 }
@@ -251,9 +275,67 @@ pub fn press_keys(pid: i32, chord: Chord) -> Result<(), String> {
     key(pid, chord.key, chord.flags, None)
 }
 
+/// Run `work` on the main thread, where the app loop runs. None if that thread is busy too long.
+fn on_main<T: Send + 'static>(work: fn() -> T) -> Option<T> {
+    type Job<T> = (fn() -> T, mpsc::Sender<T>);
+    extern "C" fn run<T>(job: *mut c_void) {
+        // SAFETY: `job` is the box leaked below, and the queue runs it once.
+        let (work, done) = *unsafe { Box::from_raw(job.cast::<Job<T>>()) };
+        let _ = done.send(work());
+    }
+    let (done, result) = mpsc::channel();
+    let job: Box<Job<T>> = Box::new((work, done));
+    unsafe { dispatch_async_f(&raw const _dispatch_main_q, Box::into_raw(job).cast(), run::<T>) };
+    result.recv_timeout(Duration::from_secs(1)).ok()
+}
+
+/// The person's keyboard layout: the key and modifiers that type each character.
+fn layout() -> HashMap<char, Chord> {
+    // Input sources may only be read on the main thread.
+    on_main(|| unsafe {
+        let Some(source) = Cf::owned(TISCopyCurrentKeyboardLayoutInputSource()) else {
+            return HashMap::new();
+        };
+        let data = TISGetInputSourceProperty(source.raw(), kTISPropertyUnicodeKeyLayoutData);
+        if data.is_null() {
+            return HashMap::new();
+        }
+        let (layout, keyboard) = (CFDataGetBytePtr(data).cast::<c_void>(), u32::from(LMGetKbdType()));
+        let mut found = Vec::new();
+        for flags in [0, keys::SHIFT, keys::OPTION, keys::SHIFT | keys::OPTION] {
+            // The modifier bits of a layout are the event modifiers shifted right by 8.
+            let modifiers = u32::from(flags & keys::SHIFT != 0) << 1 | u32::from(flags & keys::OPTION != 0) << 3;
+            // The typing keys of ANSI, ISO and JIS keyboards, without the keypad.
+            for key in (0..=50).chain([93, 94]) {
+                let (mut dead, mut len, mut out) = (0u32, 0usize, [0u16; 4]);
+                let status = UCKeyTranslate(layout, key, 0, modifiers, keyboard, 0, &raw mut dead, out.len(), &raw mut len, out.as_mut_ptr());
+                // A dead key types nothing by itself.
+                if status != 0 || dead != 0 || len == 0 || len > out.len() {
+                    continue;
+                }
+                let mut chars = char::decode_utf16(out[..len].iter().copied());
+                if let (Some(Ok(c)), None) = (chars.next(), chars.next()) {
+                    found.push((Chord { flags, key }, c));
+                }
+            }
+        }
+        keys::layout_table(found)
+    })
+    .unwrap_or_default()
+}
+
 /// Type text into whatever holds the keyboard inside the app. With `soft_breaks` a new line is
 /// Shift+Return, because Return alone sends the message in most web editors.
-pub fn type_text(pid: impl Fn() -> Result<i32, String>, text: &str, soft_breaks: bool) -> Result<(), String> {
+pub fn type_text(pid: impl Fn() -> Result<i32, String>, text: &str, soft_breaks: bool, typing: Typing) -> Result<(), String> {
+    if typing == Typing::Keys {
+        let layout = layout();
+        for stroke in keys::strokes(text, soft_breaks, |c| layout.get(&c).copied()) {
+            let mut units = [0; 2];
+            let len = stroke.text.map(|c| c.encode_utf16(&mut units).len());
+            key(pid()?, stroke.key, stroke.flags, len.map(|n| &units[..n]))?;
+        }
+        return Ok(());
+    }
     const RETURN: u16 = 36;
     const TAB: u16 = 48;
     for (n, line) in text.replace("\r\n", "\n").split('\n').enumerate() {

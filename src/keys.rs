@@ -1,4 +1,6 @@
-//! Key names to virtual key codes (ANSI positions) and modifier flags.
+//! Key names to virtual key codes (ANSI positions) and modifier flags, and how text is typed.
+
+use std::collections::HashMap;
 
 pub const SHIFT: u64 = 0x0002_0000;
 pub const CONTROL: u64 = 0x0004_0000;
@@ -90,6 +92,62 @@ pub fn chord(keys: &[String]) -> Result<Chord, String> {
     key.map(|key| Chord { flags, key }).ok_or_else(|| "a chord needs a key besides the modifiers".into())
 }
 
+/// How text reaches the control that has the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Typing {
+    /// Up to 20 UTF-16 units in one event: fast, for text fields.
+    Chunks,
+    /// One key event per character, for apps that listen for keys themselves.
+    Keys,
+}
+
+/// Anything but a text field may hear only the first character of an event, so it gets one key
+/// per character.
+pub fn typing(role: &str, has_text_range: bool) -> Typing {
+    let text_field = matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox");
+    if text_field && has_text_range { Typing::Chunks } else { Typing::Keys }
+}
+
+/// One key event: a character with the key that types it, or Return or Tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stroke {
+    pub key: u16,
+    pub flags: u64,
+    pub text: Option<char>,
+}
+
+/// One key event per character of `text`. A character the layout has goes with its key and
+/// modifiers, any other with key 0 and the character alone. With `soft_breaks` a new line is
+/// Shift+Return.
+pub fn strokes(text: &str, soft_breaks: bool, layout: impl Fn(char) -> Option<Chord>) -> Vec<Stroke> {
+    const RETURN: u16 = 36;
+    const TAB: u16 = 48;
+    text.replace("\r\n", "\n")
+        .chars()
+        .map(|c| match c {
+            '\n' => Stroke { key: RETURN, flags: if soft_breaks { SHIFT } else { 0 }, text: None },
+            '\t' => Stroke { key: TAB, flags: 0, text: None },
+            c => {
+                let Chord { flags, key } = layout(c).unwrap_or(Chord { flags: 0, key: 0 });
+                Stroke { key, flags, text: Some(c) }
+            }
+        })
+        .collect()
+}
+
+/// A keyboard layout as the key that types each character. Where several keys type one
+/// character, the one with the fewest modifiers wins, then the first.
+pub fn layout_table(keys: impl IntoIterator<Item = (Chord, char)>) -> HashMap<char, Chord> {
+    let mut table: HashMap<char, Chord> = HashMap::new();
+    for (chord, c) in keys {
+        if c.is_control() || table.get(&c).is_some_and(|have| have.flags.count_ones() <= chord.flags.count_ones()) {
+            continue;
+        }
+        table.insert(c, chord);
+    }
+    table
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +164,46 @@ mod tests {
         assert!(parse(&["cmd"]).is_err());
         assert!(parse(&["a", "b"]).is_err());
         assert!(parse(&["hyper"]).is_err());
+    }
+
+    #[test]
+    fn only_a_text_field_takes_text_in_chunks() {
+        assert_eq!(typing("AXTextField", true), Typing::Chunks);
+        assert_eq!(typing("AXTextField", false), Typing::Keys);
+        assert_eq!(typing("AXGroup", true), Typing::Keys);
+    }
+
+    #[test]
+    fn each_character_gets_its_own_key() {
+        let us = layout_table([
+            (Chord { flags: 0, key: 18 }, '1'),
+            (Chord { flags: SHIFT, key: 24 }, '+'),
+            (Chord { flags: 0, key: 24 }, '='),
+            (Chord { flags: SHIFT, key: 0 }, 'A'),
+        ]);
+        let keys = strokes("1+A€\r\n\t=", false, |c| us.get(&c).copied());
+        let stroke = |key, flags, text| Stroke { key, flags, text };
+        assert_eq!(keys, [
+            stroke(18, 0, Some('1')),
+            stroke(24, SHIFT, Some('+')),
+            stroke(0, SHIFT, Some('A')),
+            stroke(0, 0, Some('€')),
+            stroke(36, 0, None),
+            stroke(48, 0, None),
+            stroke(24, 0, Some('=')),
+        ]);
+        assert_eq!(strokes("\n", true, |_| None), [stroke(36, SHIFT, None)]);
+    }
+
+    #[test]
+    fn a_layout_prefers_the_key_with_fewest_modifiers() {
+        let table = layout_table([
+            (Chord { flags: OPTION | SHIFT, key: 7 }, 'x'),
+            (Chord { flags: 0, key: 7 }, 'x'),
+            (Chord { flags: 0, key: 9 }, 'x'),
+            (Chord { flags: 0, key: 36 }, '\r'),
+        ]);
+        assert_eq!(table.get(&'x'), Some(&Chord { flags: 0, key: 7 }));
+        assert!(!table.contains_key(&'\r'));
     }
 }
