@@ -760,7 +760,7 @@ impl Engine {
                     None
                 } else {
                     let (el, _) = self.locate(t.hwnd, &req.target)?;
-                    focus(&el)?;
+                    keys_to(t, &el)?;
                     Some(el)
                 };
                 let combo = keys.join("+");
@@ -781,7 +781,9 @@ impl Engine {
                     let (tier, done) = press(t, &item, "MenuItem", &format!("menu command {name:?} ({combo})"))?;
                     return Ok((tier, done));
                 }
-                take_keyboard(t)?;
+                if field.is_none() {
+                    take_keyboard(t)?;
+                }
                 let watch = Watch::new(t.pid);
                 input::press_keys(keyboard_pid(t, field.as_ref())?, chord).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
                 Ok(("posted_keys", format!("sent {combo} to {}{}", t.name, watch.report(Duration::from_millis(60)))))
@@ -1234,6 +1236,8 @@ fn type_into(t: &Target, el: &Ax, text: &str) -> Done<&'static str> {
     if let Some(old) = &before
         && !page_editor
         && !secret
+        // Finder shows a value set from outside in its name box, and drops it.
+        && !is_name_box(t, el)
         && el.flag("AXEnabled") != Some(false)
     {
         let want = format!("{old}{text}");
@@ -1256,8 +1260,7 @@ fn type_into(t: &Target, el: &Ax, text: &str) -> Done<&'static str> {
             }
         }
     }
-    focus(el)?;
-    take_keyboard(t)?;
+    keys_to(t, el)?;
     let typing = typing_for(el);
     input::type_text(|| typing_pid(t, el), text, page_editor, typing).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
     // Only a text field shows what was typed.
@@ -1320,9 +1323,8 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
     if node.role == "Edit" && !secret && !wait_for(if page_editor { 0 } else { 400 }, || el.text("AXValue").as_deref() == Some(value)) {
         // Editors in web pages ignore a new value: replace what they hold by typing over it.
         if page_editor && let Some(old) = before && !value.is_empty() {
-            focus(el)?;
+            keys_to(t, el)?;
             el.set_selection(0, old.encode_utf16().count()).map_err(|e| act_error(e, node))?;
-            take_keyboard(t)?;
             input::type_text(|| typing_pid(t, el), value, page_editor, typing_for(el)).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
             if wait_for(600, || el.text("AXValue").as_deref() == Some(value)) {
                 return Ok(format!("typed over {name}"));
@@ -1391,8 +1393,7 @@ fn choose(t: &Target, el: &Ax, name: &str, option: &str) -> Done<String> {
     // A closed list in a web page picks the option whose name is typed. Nothing opens on screen.
     let shows = || el.text("AXValue").is_some_and(|v| v.trim().eq_ignore_ascii_case(option.trim()));
     if in_page(el) {
-        focus(el)?;
-        take_keyboard(t)?;
+        keys_to(t, el)?;
         // A page adds keys to what was spelled a moment ago, so a second try starts a new word.
         for pause in [0, 1_100] {
             std::thread::sleep(Duration::from_millis(pause));
@@ -1441,9 +1442,8 @@ fn submit_field(t: &Target, el: &Ax) -> Done<()> {
         Err(AxFailure::Unsupported) => {}
         Err(_) => return Err(unconfirmed("submission")),
     }
-    focus(el)?;
+    keys_to(t, el)?;
     let enter = keys::Chord { flags: 0, key: 36 };
-    take_keyboard(t)?;
     input::press_keys(keyboard_pid(t, Some(el))?, enter).map_err(|e| RpcError::new(ErrorCode::Internal, e))
 }
 
@@ -1451,7 +1451,18 @@ fn submit_field(t: &Target, el: &Ax) -> Done<()> {
 
 /// Whether keys sent to the app reach this window.
 fn has_keyboard(t: &Target) -> bool {
-    t.app.element("AXFocusedWindow").is_some_and(|w| is_window(t, &w))
+    match t.app.element("AXFocusedWindow") {
+        Some(window) => is_window(t, &window),
+        None => t.app.element("AXFocusedUIElement").is_some_and(|el| is_name_box(t, &el)),
+    }
+}
+
+/// Whether a field is the box in which Finder renames an item. It floats over the app's main window
+/// as a window of its own, outside that window's tree.
+fn is_name_box(t: &Target, el: &Ax) -> bool {
+    el.text("AXRole").as_deref() == Some("AXTextField")
+        && el.element("AXParent").is_some_and(|p| p.text("AXRole").as_deref() == Some("AXApplication"))
+        && t.app.element("AXMainWindow").is_some_and(|w| is_window(t, &w))
 }
 
 /// Whether `window` is the target or a sheet on it. A sheet has a number of its own.
@@ -1474,6 +1485,28 @@ fn make_key(t: &Target) -> bool {
     u32::try_from(t.hwnd).is_ok_and(|window| input::make_key(window, before))
 }
 
+/// Give a control the keys of its window. In the background the window becomes its app's key window
+/// first: some fields take the focus or hear keys only then. It keeps its place on the screen.
+fn keys_to(t: &Target, el: &Ax) -> Done<()> {
+    let ready = || has_keyboard(t) && el.flag("AXFocused") == Some(true);
+    if t.window().is_some() && screen::front_pid() != Some(t.pid) {
+        // An app that holds itself active already hears keys. Activating it again could end an edit.
+        if t.app.flag("AXFrontmost") == Some(true) && ready() {
+            return Ok(());
+        }
+        if make_key(t) {
+            let _ = el.set("AXFocused", &Cf::bool(true));
+            let done = wait_for(300, ready);
+            front_look();
+            if done {
+                return Ok(());
+            }
+        }
+    }
+    focus(el)?;
+    take_keyboard(t)
+}
+
 // A Tab, Return or a change in the app can move focus between chunks of one request.
 fn typing_pid(t: &Target, el: &Ax) -> Result<i32, String> {
     keyboard_pid(t, Some(el)).map_err(|_| "keyboard focus changed; some of the text may already have arrived".into())
@@ -1486,7 +1519,7 @@ fn keyboard_pid(t: &Target, expected: Option<&Ax>) -> Done<i32> {
         return fail(ErrorCode::FocusNotVerified, "keyboard focus changed; no keys were sent");
     }
     let Some(el) = focused else { return Ok(t.pid) };
-    let window = el.element("AXWindow");
+    let window = el.element("AXWindow").filter(|_| !is_name_box(t, &el));
     let pid = el.pid().ok_or_else(|| RpcError::new(ErrorCode::FocusNotVerified, "no process owns the keyboard focus"))?;
     if window.map_or(pid != t.pid && el.window_id() != t.window(), |w| !is_window(t, &w)) {
         return fail(ErrorCode::FocusNotVerified, "the focused control belongs to another window");
