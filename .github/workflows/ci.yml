@@ -1,0 +1,30 @@
+name: ci
+on:
+  push:
+    paths-ignore: ["**/*.md", "docs/**"]
+  pull_request:
+    paths-ignore: ["**/*.md", "docs/**"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  # Everything that is not Mac code.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo test --locked
+
+  # Installs machand the way the README says. A runner cannot grant the permissions, so this ends
+  # where macOS wants a person.
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: sh scripts/install.sh target/release/machand
+      - run: ~/.local/bin/machand call --op '{"method":"ping"}'
+      - run: swiftc -o /tmp/packing-list examples/packing-list.swift
