@@ -53,7 +53,7 @@ A name that does not exist gets an error with the names that do: `"code":"not_fo
 - Reading app windows, dialogs and web pages in Chromium and Electron apps as text, also when other windows cover them.
 - Pressing, typing, setting fields and sliders, choosing from lists, scrolling and sending shortcuts to windows in the background.
 - Running menu bar commands by their path, such as File > New, without opening the menu. This also works in an app that has no window open.
-- Reading a result back before it reports success. When it cannot tell what happened, it says so.
+- Reading fields, boxes and sliders back before it reports success. When it cannot tell what happened, it says so.
 - Pictures of a single window as JPEG or PNG, for what has no controls.
 
 ## What it cannot do
@@ -61,7 +61,7 @@ A name that does not exist gets an error with the names that do: `"code":"not_fo
 - Touch ID, password and consent prompts accept only a real person.
 - Clicks and keys for windows in the background use calls that Apple does not document. A new macOS version can break them.
 - A locked Mac stays locked. If only the display sleeps, machand wakes it.
-- It sees the windows of the current Space, not those on other Spaces.
+- `windows` lists the current Space. With `"include_minimized":true` it also names windows on other Spaces, but they can be read only after their app has come to the front.
 - It takes pictures of windows, not of the whole screen.
 - Open and save panels belong to another process. Their fields and buttons work, but keys such as Escape do not reach them.
 - Menu bar items that macOS hides behind its overflow button are not readable.
@@ -119,7 +119,7 @@ Use `machand call --op -` to work with Mac app windows. It reads one JSON reques
 
 ## While you use the device
 
-Your mouse pointer never moves, your clipboard is not used, and the app in front stays there. Clicks and keys go to the one app they are meant for. If an app comes forward by itself after a step, machand gives the front back to yours, at most twice for each request. It leaves the front alone when you have just clicked or switched apps with a modifier key, as in Command-Tab. If you switched with a plain key, such as Return in a launcher, to the very app that machand is using, that switch can be undone.
+Your mouse pointer never moves, your clipboard is not used, and the app in front stays there unless a request asks for another one with `focus_window`. Clicks and keys go to the one app they are meant for. If an app comes forward by itself after a step, machand gives the front back to yours, at most twice for each request. It leaves the front alone when you have just clicked or switched apps with a modifier key, as in Command-Tab. If you switched with a plain key, such as Return in a launcher, to the very app that machand is using, that switch can be undone.
 
 ## Permissions and safety
 
@@ -135,10 +135,10 @@ Faults in security are reported as described in [SECURITY.md](SECURITY.md).
 2. `machand call` sends one JSON request over the socket and prints the JSON answer.
 3. For a reading the daemon walks the window's accessibility tree and leaves out what has no name and no use.
 4. Every control gets a number, and the element behind it is remembered.
-5. A step finds its control by number or name. If it is not in the last reading, the whole window is read once more.
+5. A step finds its control by number or name. If a name is not in the last reading, the whole window is read once more.
 6. A press uses the accessibility action of the control, or a click event sent to that window if there is none.
 7. Text goes in through the field's value where the app allows it, otherwise as key events sent to that app.
-8. The value is read again before the step counts as done.
+8. A field, box or slider is read again before the step counts as done. After a click or a shortcut machand only reports a window that opened.
 9. After each step the daemon looks which app is in front and gives the front back if needed.
 10. Pictures come from ScreenCaptureKit, which can take a covered window.
 

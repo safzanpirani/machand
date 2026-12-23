@@ -6,7 +6,7 @@ Say which version you used and what somebody could do with the fault. Steps that
 
 These count as faults:
 
-- a program of another user, or a sandboxed app, that gets an answer from the daemon,
+- a program of another user that gets an answer from the daemon,
 - a step that reaches another app or window than the one named in the request,
 - a way to change the installed app or its signature without your user's rights.
 
