@@ -67,7 +67,14 @@ cat > "$new/Contents/Info.plist" <<PLIST
 <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
+# codesign finds the identity only in a keychain that is on the search list, so ours is on it meanwhile.
+saved=$(security list-keychains -d user)
+restore() { printf '%s\n' "$saved" | xargs security list-keychains -d user -s; }
+trap restore EXIT
+printf '%s\n' "$saved" | xargs security list-keychains -d user -s "$keychain"
 codesign --force --sign "$identity" --keychain "$keychain" --identifier "$label" "$new"
+restore
+trap - EXIT
 codesign --verify --strict "$new"
 
 cat > "$plist" <<PLIST
