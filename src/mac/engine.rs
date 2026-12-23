@@ -766,10 +766,15 @@ impl Engine {
                 let combo = keys.join("+");
                 // An app in the background ignores many shortcuts, but its menu command still works.
                 if chord.flags & keys::COMMAND != 0
-                    && let Some(item) = menu_command(&t.app, chord)
+                    && let Some(mut item) = menu_command(&t.app, chord)
                 {
                     let name = item.text("AXTitle").unwrap_or_default();
                     enable_command(t, &item, &format!("{name:?} ({combo})"))?;
+                    // The same trap as in `menu`: the command may have moved.
+                    if item.text("AXTitle").as_deref() != Some(&name) {
+                        item = menu_command(&t.app, chord)
+                            .ok_or_else(|| RpcError::new(ErrorCode::NotFound, format!("the menu command {combo} is gone")))?;
+                    }
                     if field.is_some() {
                         keyboard_pid(t, field.as_ref())?;
                     }
@@ -920,27 +925,40 @@ impl Engine {
     /// Run one of an app's menu commands by its titles, without opening the menu.
     pub fn menu(&mut self, hwnd: u64, path: &[String]) -> Done<String> {
         let t = self.target(hwnd)?;
-        let mut here = t.app.element("AXMenuBar").ok_or_else(|| {
-            RpcError::new(ErrorCode::Unsupported, format!("{} has no menu bar", t.name))
-        })?;
-        for (depth, want) in path.iter().enumerate() {
-            let mut items = here.elements("AXChildren").map_err(read_error)?;
-            // A menu bar item or submenu holds one menu, which holds the commands.
-            if depth > 0 {
-                items = items.iter().filter_map(|m| m.elements("AXChildren").ok()).flatten().collect();
-            }
-            let title = |i: &Ax| i.text("AXTitle").unwrap_or_default();
-            let clean = |s: &str| s.trim().trim_end_matches(['…', '.']).to_lowercase();
-            let Some(next) = items.iter().find(|i| clean(&title(i)) == clean(want)) else {
-                let names: Vec<String> = items.iter().map(title).collect();
-                return Err(RpcError::new(ErrorCode::NotFound, format!("no menu item {want:?}"))
-                    .candidates(name_candidates(names.iter().map(String::as_str), want)));
-            };
-            here = next.clone();
+        front_use(t.pid);
+        let what = format!("{:?}", path.join(" > "));
+        enable_command(&t, &menu_item(&t, path)?, &what)?;
+        // Taking the keyboard can make the app fill its menus. A command found before that may then
+        // stand for its neighbour, so find it again.
+        let item = menu_item(&t, path)?;
+        if item.flag("AXEnabled") == Some(false) {
+            return Err(disabled(&what));
         }
-        enable_command(&t, &here, &format!("{:?}", path.join(" > ")))?;
-        Ok(press(&t, &here, "MenuItem", &format!("menu command {:?}", path.join(" > ")))?.1)
+        Ok(press(&t, &item, "MenuItem", &format!("menu command {what}"))?.1)
     }
+}
+
+/// The menu command with these titles, from the menu bar down.
+fn menu_item(t: &Target, path: &[String]) -> Done<Ax> {
+    let mut here = t.app.element("AXMenuBar").ok_or_else(|| {
+        RpcError::new(ErrorCode::Unsupported, format!("{} has no menu bar", t.name))
+    })?;
+    for (depth, want) in path.iter().enumerate() {
+        let mut items = here.elements("AXChildren").map_err(read_error)?;
+        // A menu bar item or submenu holds one menu, which holds the commands.
+        if depth > 0 {
+            items = items.iter().filter_map(|m| m.elements("AXChildren").ok()).flatten().collect();
+        }
+        let title = |i: &Ax| i.text("AXTitle").unwrap_or_default();
+        let clean = |s: &str| s.trim().trim_end_matches(['…', '.']).to_lowercase();
+        let Some(next) = items.iter().find(|i| clean(&title(i)) == clean(want)) else {
+            let names: Vec<String> = items.iter().map(title).collect();
+            return Err(RpcError::new(ErrorCode::NotFound, format!("no menu item {want:?}"))
+                .candidates(name_candidates(names.iter().map(String::as_str), want)));
+        };
+        here = next.clone();
+    }
+    Ok(here)
 }
 
 /// Whether a web-based app has yet to list the page its window shows.
@@ -1482,8 +1500,12 @@ fn enable_command(t: &Target, item: &Ax, what: &str) -> Done<()> {
     if enabled() {
         return Ok(());
     }
-    Err(RpcError::new(ErrorCode::Unsupported, format!("the menu command {what} is disabled right now"))
-        .hint("it may need a selection first; some apps enable it only while they are in front (focus the window)"))
+    Err(disabled(what))
+}
+
+fn disabled(what: &str) -> RpcError {
+    RpcError::new(ErrorCode::Unsupported, format!("the menu command {what} is disabled right now"))
+        .hint("it may need a selection first; some apps enable it only while they are in front (focus the window)")
 }
 
 /// The menu command a shortcut stands for.
