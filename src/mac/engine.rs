@@ -3,8 +3,9 @@
 use super::ax::{Ax, AxFailure, CGPoint, Fields, Watcher};
 use super::cf::Cf;
 use super::{input, screen};
-use crate::keys;
+use crate::{front, keys};
 use crate::roles::{Press, common_role, opens_menu, press_of};
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::process::Command;
 use std::sync::Mutex;
@@ -92,16 +93,11 @@ fn let_settle(hwnd: u64) {
 struct Watch {
     pid: i32,
     before: HashSet<u32>,
-    front: Option<i32>,
 }
 
 impl Watch {
     fn new(pid: i32) -> Self {
-        Self {
-            pid,
-            before: screen::windows(false).iter().map(|w| w.id).collect(),
-            front: screen::front_pid(),
-        }
+        Self { pid, before: screen::windows(false).iter().map(|w| w.id).collect() }
     }
 
     fn opened(&self) -> Option<String> {
@@ -126,18 +122,74 @@ impl Watch {
             opened = self.opened();
         }
         let mut text = opened.map_or(String::new(), |o| format!("; {o}"));
-        if let Some(front) = self.front
-            && front != self.pid
-            && screen::front_pid() == Some(self.pid)
-        {
-            text.push_str(if screen::activate(front) {
-                "; the app came to the front by itself, and the person's app was put back"
-            } else {
-                "; the app came to the front by itself"
-            });
+        match front_look() {
+            Some(true) => text.push_str("; the app came to the front by itself, and the person's app was put back"),
+            Some(false) => text.push_str("; the app came to the front by itself"),
+            None => {}
         }
         text
     }
+}
+
+/// The front app during one request: the person's app, the apps the request uses, how often the
+/// front was given back, and when it was last looked at.
+struct Front {
+    person: Option<i32>,
+    used: Vec<i32>,
+    given: u8,
+    asks_focus: bool,
+    since: Instant,
+}
+
+/// The app a request was last asked to bring to the front, and when.
+static FOCUSED: Mutex<Option<(i32, Instant)>> = Mutex::new(None);
+/// How long an app may take to come forward after a click, a shortcut or a request.
+const SWITCH: Duration = Duration::from_millis(500);
+
+thread_local! {
+    /// A request runs on one thread from start to end.
+    static FRONT: RefCell<Option<Front>> = const { RefCell::new(None) };
+}
+
+/// Start a request: the app in front now is the person's.
+pub fn front_begin() {
+    let person = screen::front_pid();
+    FRONT.set(Some(Front { person, used: Vec::new(), given: 0, asks_focus: false, since: Instant::now() }));
+}
+
+/// Start a step. A step that asks for focus may bring its app forward.
+pub fn front_step(asks_focus: bool) {
+    FRONT.with_borrow_mut(|f| f.iter_mut().for_each(|f| f.asks_focus = asks_focus));
+}
+
+/// An app this request uses in the background.
+fn front_use(pid: i32) {
+    FRONT.with_borrow_mut(|f| f.iter_mut().filter(|f| !f.used.contains(&pid)).for_each(|f| f.used.push(pid)));
+}
+
+/// Look at the front app. When an app in use came forward by itself, the person's app goes back in
+/// front, at most twice per request. Some(true) if it was put back, Some(false) if it was not.
+pub fn front_look() -> Option<bool> {
+    FRONT.with_borrow_mut(|f| {
+        let f = f.as_mut()?;
+        let now = screen::front_pid();
+        // An app takes a moment to come forward after the click that calls it.
+        let person = input::person_acted(f.since.elapsed() + SWITCH);
+        // Another request may have been asked to bring this app forward meanwhile.
+        let asks_focus = f.asks_focus
+            || FOCUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some_and(|(pid, at)| Some(pid) == now && at + SWITCH >= f.since);
+        let look = front::Look { before: f.person, now, used: &f.used, person, asks_focus, given: f.given };
+        let back = front::give_back(&look);
+        f.since = Instant::now();
+        if let Some(back) = back {
+            f.given += 1;
+            return Some(screen::activate(back) && wait_for(300, || screen::front_pid() == Some(back)));
+        }
+        let by_itself = now != f.person && now.is_some_and(|p| f.used.contains(&p)) && !person && !asks_focus;
+        // Whatever is in front now and stays there is the person's app from here on.
+        f.person = now;
+        by_itself.then_some(false)
+    })
 }
 
 /// A live element and the name it had by itself when it was listed.
@@ -604,6 +656,7 @@ impl Engine {
 
     pub fn act(&mut self, req: &ActRequest) -> Done<ResponsePayload> {
         let t = self.target(req.hwnd)?;
+        front_use(t.pid);
         let (tier, detail) = self.act_on(&t, req)?;
         Ok(ResponsePayload::Act {
             tier_used: tier.into(),
@@ -1470,6 +1523,7 @@ fn window_state(t: &Target, state: WindowStateOp) -> Done<(&'static str, String)
         WindowStateOp::Focus => {
             let _ = t.root.set("AXMinimized", &Cf::bool(false));
             let _ = t.root.perform("AXRaise");
+            *FOCUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((t.pid, Instant::now()));
             screen::activate(t.pid);
             if !wait_for(1_000, || screen::front_pid() == Some(t.pid) && has_keyboard(t)) {
                 return fail(ErrorCode::FocusNotVerified, format!("{} did not come to the front", t.name));
@@ -1556,7 +1610,6 @@ fn holds_text(engine: &mut Engine, hwnd: u64, text: &str, require_complete: bool
 pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep, request_deadline: Instant) -> Done<ResponsePayload> {
     let list = || engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner).windows(true);
     let before = list();
-    let front = screen::front_pid();
     let is_file = step.path.contains('/');
     let mut open = Command::new("/usr/bin/open");
     open.arg("-g");
@@ -1593,11 +1646,8 @@ pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep, request_deadline: Insta
     let start = Instant::now();
     let deadline = request_deadline.min(start + Duration::from_millis(step.timeout_ms.min(60_000)));
     let give_back = |opened: u32| {
-        if let Some(front) = front
-            && front != opened as i32 && screen::front_pid() == Some(opened as i32)
-        {
-            screen::activate(front);
-        }
+        front_use(opened as i32);
+        front_look();
     };
     // A file or link belongs to the app that opens its kind, whatever that app is called.
     let wanted = |w: &WindowInfo| match (&handler, document) {

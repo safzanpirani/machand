@@ -1,5 +1,6 @@
 //! `machand`: a Mac computer-use daemon and its command line client.
 
+mod front;
 mod keys;
 mod roles;
 

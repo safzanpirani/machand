@@ -1,7 +1,8 @@
 //! The daemon: one owner-only socket, one request per connection turn, one engine.
 
 use crate::mac::ax::Ax;
-use crate::mac::engine::{Engine, launch, wait_change};
+use crate::front;
+use crate::mac::engine::{Engine, front_begin, front_look, front_step, launch, wait_change};
 use crate::mac::{input, screen};
 use crate::socket_path;
 use serde_json::{Value, json};
@@ -84,6 +85,7 @@ fn answer(request: Value) -> (Value, Vec<u8>) {
     let deadline = start + Duration::from_millis(request["deadline_ms"].as_u64().unwrap_or(600_000).min(600_000));
     let id = request["id"].as_u64().unwrap_or(0);
     let took = || start.elapsed().as_millis() as u64;
+    front_begin();
     // Two requests the shared format does not have.
     if let Some(reply) = own_request(&request["op"], deadline) {
         let value = match reply {
@@ -120,7 +122,10 @@ fn own_request(op: &Value, deadline: Instant) -> Option<Done<Value>> {
             let mut engine = locked_engine();
             let (hwnd, _) = engine.resolve(op["hwnd"].as_u64().unwrap_or(0), window.as_ref())?;
             in_time(deadline)?;
-            let detail = engine.menu(hwnd, &path)?;
+            let detail = engine.menu(hwnd, &path);
+            drop(engine);
+            front_look();
+            let detail = detail?;
             Ok(json!({"kind": "act", "tier_used": "ax_menu", "refound": false, "detail": detail, "resolved_point": null}))
         })()),
         _ => None,
@@ -196,7 +201,11 @@ fn run(op: &RequestOp, others: &mut Vec<WindowMatch>, deadline: Instant) -> Done
                     let mut engine = locked_engine();
                     let hwnd = pick(&mut engine, r.hwnd, r.window.as_ref(), others)?;
                     in_time(deadline)?;
-                    plain(engine.act(&ActRequest { hwnd, window: None, ..r.clone() })?)
+                    front_step(front::asks_focus(&r.kind));
+                    let done = engine.act(&ActRequest { hwnd, window: None, ..r.clone() });
+                    drop(engine);
+                    front_look();
+                    plain(done?)
                 }
                 _ => unreachable!("handled above"),
             }
@@ -210,8 +219,20 @@ fn pick(engine: &mut Engine, hwnd: u64, window: Option<&WindowSelector>, others:
     Ok(hwnd)
 }
 
-/// Run one step. `default` is the window of steps that name none.
+/// Run one step, and give the front back if an app in use took it by itself.
 fn step(step: &BatchStep, default: u64, others: &mut Vec<WindowMatch>, deadline: Instant) -> Done<ResponsePayload> {
+    front_step(match step {
+        BatchStep::FocusWindow(_) => true,
+        BatchStep::Act(a) => front::asks_focus(&a.kind),
+        _ => false,
+    });
+    let done = run_step(step, default, others, deadline);
+    front_look();
+    done
+}
+
+/// `default` is the window of steps that name none.
+fn run_step(step: &BatchStep, default: u64, others: &mut Vec<WindowMatch>, deadline: Instant) -> Done<ResponsePayload> {
     in_time(deadline)?;
     let mut window = |hwnd: u64, selector: Option<&WindowSelector>| {
         let hwnd = if hwnd == 0 && selector.is_none() { default } else { hwnd };

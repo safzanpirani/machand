@@ -290,6 +290,15 @@ pub fn spell(pid: impl Fn() -> Result<i32, String>, text: &str) -> Result<(), St
     Ok(())
 }
 
+/// Whether the person clicked, or pressed a modifier as Command-Tab does, within `within`.
+pub fn person_acted(within: Duration) -> bool {
+    // Mouse buttons down and modifier changes, from the hardware only.
+    [1, 3, 25, 12].into_iter().any(|kind| {
+        let seconds = unsafe { CGEventSourceSecondsSinceLastEventType(1, kind) };
+        (0.0..=within.as_secs_f64()).contains(&seconds)
+    })
+}
+
 /// Time since the person last used a real mouse, trackpad or keyboard.
 pub fn since_person() -> Duration {
     // Hardware state only: events this process posts do not count.
