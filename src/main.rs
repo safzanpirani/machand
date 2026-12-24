@@ -8,6 +8,8 @@ mod roles;
 mod daemon;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(any(target_os = "macos", test))]
+mod multi;
 
 use serde_json::{Value, json};
 use std::io::Read;

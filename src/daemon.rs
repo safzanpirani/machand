@@ -88,8 +88,12 @@ fn answer(request: Value) -> (Value, Vec<u8>) {
     let took = || start.elapsed().as_millis() as u64;
     front_begin();
     if request["op"]["method"] == "multi" {
-        let reply = match multi(&request, deadline) {
-            Ok(replies) => json!({"id": id, "ok": true, "elapsed_ms": took(), "result": {"kind": "multi", "replies": replies}}),
+        let reply = match multi(request, deadline) {
+            Ok(replies) => {
+                let mut reply = json!({"id": id, "ok": true, "elapsed_ms": took(), "result": {"kind": "multi"}});
+                reply["result"]["replies"] = Value::Array(replies);
+                reply
+            }
             Err(e) => json!({"id": id, "ok": false, "elapsed_ms": took(), "error": e}),
         };
         return (reply, Vec::new());
@@ -101,36 +105,41 @@ fn answer(request: Value) -> (Value, Vec<u8>) {
 const MULTI: usize = 16;
 
 /// Several requests in one, in order, until one fails. A `settle` among them waits for the reaction to those before it.
-fn multi(request: &Value, deadline: Instant) -> Done<Vec<Value>> {
+fn multi(mut request: Value, deadline: Instant) -> Done<Vec<Value>> {
     let bad = |what: &str| RpcError::new(ErrorCode::InvalidRequest, format!("multi {what}; nothing was sent"));
-    let ops = request["op"]["requests"].as_array().filter(|a| (1..=MULTI).contains(&a.len())).ok_or_else(|| bad("needs 1 to 16 requests"))?;
+    let requests = request["op"]["requests"].take();
+    let ops = requests.as_array().filter(|a| (1..=MULTI).contains(&a.len())).ok_or_else(|| bad("needs 1 to 16 requests"))?;
     if ops.iter().any(|op| matches!(op["method"].as_str(), None | Some("multi" | "capture"))) {
         return Err(bad("takes no capture and no multi"));
     }
     let watched = ops.iter().find(|op| op["method"] == "settle").and_then(|op| op["hwnd"].as_u64());
     // Watching starts before the first step, so that no reaction is missed.
-    let app = watched.and_then(|hwnd| locked_engine().app(hwnd).ok());
+    let app = if let Some(hwnd) = watched {
+        ready(deadline)?;
+        locked_engine().app(hwnd).ok()
+    } else {
+        None
+    };
     let events = Cell::new(0);
     let watcher = app.as_ref().and_then(|app| Watcher::new(app, &events));
     leave_opened(watched.is_some());
-    let mut replies = Vec::with_capacity(ops.len());
-    for op in ops {
+    let replies = crate::multi::collect(ops.iter().map(|op| {
         let start = Instant::now();
-        let reply = if op["method"] == "settle" {
+        if let Err(e) = in_time(deadline) {
+            return json!({"ok": false, "error": e});
+        }
+        if op["method"] == "settle" {
             let ms = |name: &str, default: u64| Duration::from_millis(op[name].as_u64().unwrap_or(default).min(60_000));
             let limit = ms("timeout_ms", 1_200).min(deadline.saturating_duration_since(start));
-            json!({"ok": true, "result": settle(watcher.as_ref(), &events, ms("first_ms", 800), ms("quiet_ms", 120), limit)})
+            let result = settle(watcher.as_ref(), &events, ms("first_ms", 800), ms("quiet_ms", 120), limit);
+            leave_opened(false);
+            json!({"ok": true, "result": result})
         } else {
             let mut single = request.clone();
             single["op"] = op.clone();
             one(single, start, deadline).0
-        };
-        let failed = reply["ok"] != true;
-        replies.push(reply);
-        if failed {
-            break;
         }
-    }
+    }));
     leave_opened(false);
     Ok(replies)
 }
