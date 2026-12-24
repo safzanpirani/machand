@@ -1,7 +1,7 @@
 //! The daemon: one owner-only socket, one request per connection turn, one engine.
 
 use crate::mac::ax::{Ax, Watcher};
-use crate::front;
+use crate::{front, hands};
 use crate::mac::engine::{Engine, front_begin, front_look, front_step, launch, leave_opened, settle, wait_change};
 use crate::mac::{input, screen};
 use crate::socket_path;
@@ -17,6 +17,7 @@ use winhand_proto::wire::{read_frame_bounded, write_frame};
 
 static ENGINE: OnceLock<Mutex<Engine>> = OnceLock::new();
 static STARTED: OnceLock<Instant> = OnceLock::new();
+static HANDS: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 type Done<T> = Result<T, RpcError>;
 
@@ -55,6 +56,7 @@ pub fn serve() -> Result<(), String> {
 unsafe extern "C" {
     fn getpeereid(fd: i32, uid: *mut u32, gid: *mut u32) -> i32;
     fn getuid() -> u32;
+    fn getsockopt(fd: i32, level: i32, name: i32, value: *mut i32, size: *mut u32) -> i32;
 }
 
 fn same_user(stream: &UnixStream) -> bool {
@@ -62,12 +64,20 @@ fn same_user(stream: &UnixStream) -> bool {
     unsafe { getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0 && uid == getuid() }
 }
 
+/// The process at the other end of a socket.
+fn peer(stream: &UnixStream) -> Option<i32> {
+    const SOL_LOCAL: i32 = 0;
+    const LOCAL_PEERPID: i32 = 2;
+    let (mut pid, mut size) = (0, 4);
+    (unsafe { getsockopt(stream.as_raw_fd(), SOL_LOCAL, LOCAL_PEERPID, &mut pid, &mut size) } == 0).then_some(pid)
+}
+
 fn client(mut stream: UnixStream) {
     if !same_user(&stream) {
         return;
     }
     while let Ok(Some((request, _))) = read_frame_bounded::<_, Value>(&mut stream, 0) {
-        let (reply, body) = answer(request);
+        let (reply, body) = answer(request, &stream);
         if write_frame(&mut stream, &reply, &body).is_err() {
             return;
         }
@@ -75,18 +85,20 @@ fn client(mut stream: UnixStream) {
 }
 
 fn in_time(deadline: Instant) -> Done<()> {
-    if Instant::now() >= deadline {
+    if Instant::now() >= deadline + hands::waited() {
         return Err(RpcError::new(ErrorCode::Timeout, "request expired before this step could start"));
     }
     Ok(())
 }
 
-fn answer(request: Value) -> (Value, Vec<u8>) {
+fn answer(request: Value, client: &UnixStream) -> (Value, Vec<u8>) {
     let start = Instant::now();
-    let deadline = start + Duration::from_millis(request["deadline_ms"].as_u64().unwrap_or(600_000).min(600_000));
+    let time = Duration::from_millis(request["deadline_ms"].as_u64().unwrap_or(600_000).min(600_000));
+    let deadline = start + time;
     let id = request["id"].as_u64().unwrap_or(0);
     let took = || start.elapsed().as_millis() as u64;
     front_begin();
+    let _hands = hands::begin(HANDS.get_or_init(crate::hands_path), &request["op"], time, |line| same_user(line).then(|| peer(client))?);
     if request["op"]["method"] == "multi" {
         let reply = match multi(request, deadline) {
             Ok(replies) => {
@@ -259,6 +271,7 @@ fn run(op: &RequestOp, others: &mut Vec<WindowMatch>, deadline: Instant) -> Done
                 RequestOp::Find(r) => plain(step(&BatchStep::Find(r.clone()), 0, others, deadline)?),
                 RequestOp::WaitChange(r) => plain(step(&BatchStep::Wait(r.clone()), 0, others, deadline)?),
                 RequestOp::Act(r) => {
+                    show(r.hwnd, r.window.as_ref(), &r.target, &r.kind);
                     let mut engine = locked_engine();
                     let hwnd = pick(&mut engine, r.hwnd, r.window.as_ref(), others)?;
                     in_time(deadline)?;
@@ -280,8 +293,21 @@ fn pick(engine: &mut Engine, hwnd: u64, window: Option<&WindowSelector>, others:
     Ok(hwnd)
 }
 
+/// Shows an act before anything of it begins. Nobody waits for the engine meanwhile, and the act then looks
+/// for its control as if nothing had been shown.
+fn show(hwnd: u64, window: Option<&WindowSelector>, target: &ElementTarget, kind: &ActionKind) {
+    hands::show(kind, || {
+        let mut engine = locked_engine();
+        let (hwnd, _) = engine.resolve(hwnd, window).ok()?;
+        Some((hwnd, engine.place(hwnd, target, kind)?))
+    });
+}
+
 /// Run one step, and give the front back if an app in use took it by itself.
 fn step(step: &BatchStep, default: u64, others: &mut Vec<WindowMatch>, deadline: Instant) -> Done<ResponsePayload> {
+    if let BatchStep::Act(a) = step {
+        show(if a.hwnd == 0 && a.window.is_none() { default } else { a.hwnd }, a.window.as_ref(), &a.target, &a.kind);
+    }
     front_step(match step {
         BatchStep::FocusWindow(_) => true,
         BatchStep::Act(a) => front::asks_focus(&a.kind),

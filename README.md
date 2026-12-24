@@ -122,6 +122,19 @@ Use `machand call --op -` to work with Mac app windows. It reads one JSON reques
 
 Your mouse pointer never moves, your clipboard is not used, and the app in front stays there unless a request asks for another one with `focus_window`. Clicks and keys go to the one app they are meant for. If an app comes forward by itself after a step, machand gives the front back to yours, at most twice for each request. It leaves the front alone when you have just clicked or switched apps with a modifier key, as in Command-Tab. If you switched with a plain key, such as Return in a launcher, to the very app that machand is using, that switch can be undone.
 
+## Showing the acts
+
+A program of yours can show what an agent does, for example with a hand that presses the button. It listens on the Unix socket `~/Library/Application Support/PaperHands/hands.sock`. For each request the daemon opens a line to it and writes JSON, one object per line. The first one names the process that sent the request. After that comes one for every act, just before the act is carried out:
+
+```json
+{"agent":4711}
+{"act":"press","window":812,"x":640,"y":360,"width":90,"ms":500}
+```
+
+`act` is `press`, `toggle`, `type`, `scroll_up` or `scroll_down`. `x` and `y` are the middle of the control on the screen. The daemon then waits up to `ms` milliseconds for one byte of any value. This is at most half a second for one act and four seconds for one request, and at most a third of the request's time limit. After an error or a late answer the daemon asks no more in that request. The acts, their order and the answers stay the same.
+
+Typed text is not sent, nor how long it is. Menu commands, keys and controls that no listing has shown yet are not told. The socket has to be a real one that belongs to your user. Without it a request costs a few microseconds more.
+
 ## Permissions and safety
 
 Accessibility and Screen Recording together let machand read and use every app of your account. macOS gives them to MacHand alone, but any program that runs under your user can send requests to it. The daemon opens no network port. It listens on a socket file that only your user can open, and it checks the user of each connection.

@@ -652,7 +652,29 @@ impl Engine {
         }
     }
 
+    /// Where an act will land, by what is known already: no app is asked and nothing is listed.
+    pub fn place(&self, hwnd: u64, target: &ElementTarget, kind: &ActionKind) -> Option<Rect> {
+        let window = screen::window(u32::try_from(hwnd).ok()?)?.rect;
+        let (epoch, index) = match target {
+            ElementTarget::Point { x, y, .. } => return Some(Rect::new(window.x + x, window.y + y, 0, 0)).filter(|r| window.contains(r.center())),
+            ElementTarget::Focused => return matches!(kind, ActionKind::Scroll { .. }).then_some(window),
+            ElementTarget::Token { token, .. } => SnapshotToken::parse(token).map(|t| (t.epoch, t.index))?,
+            ElementTarget::Locator { .. } => self.pick_listed(hwnd, target).ok().map(|(epoch, node)| (epoch, node.index))?,
+        };
+        let listed = |index| self.ledger.resolve(hwnd, SnapshotToken { epoch, index }).ok().map(|n| n.rect);
+        // The window may have moved since it was listed.
+        let (at, before) = (listed(index)?, listed(0)?);
+        let now = Rect::new(at.x + window.x - before.x, at.y + window.y - before.y, at.width, at.height);
+        (!now.is_empty() && window.contains(now.center())).then_some(now)
+    }
+
     fn locate_listed(&self, hwnd: u64, target: &ElementTarget) -> Done<(Ax, UiNode)> {
+        let (epoch, node) = self.pick_listed(hwnd, target)?;
+        Ok((self.live(hwnd, epoch, &node)?, node))
+    }
+
+    /// The control of the latest listing that a label means.
+    fn pick_listed(&self, hwnd: u64, target: &ElementTarget) -> Done<(u32, UiNode)> {
         let ElementTarget::Locator { automation_id, role, name } = target else {
             return fail(ErrorCode::InvalidRequest, "not a locator");
         };
@@ -684,7 +706,7 @@ impl Engine {
             }
         }
         match found[..] {
-            [node] => Ok((self.live(hwnd, snap.epoch, node)?, node.clone())),
+            [node] => Ok((snap.epoch, node.clone())),
             [] => {
                 let wanted = name.as_deref().or(automation_id.as_deref()).unwrap_or("");
                 Err(RpcError::new(ErrorCode::NotFound, "no control in the window has that name or role")

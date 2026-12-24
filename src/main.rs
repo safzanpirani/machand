@@ -1,6 +1,8 @@
 //! `machand`: a Mac computer-use daemon and its command line client.
 
 mod front;
+#[cfg(any(target_os = "macos", test))]
+mod hands;
 mod keys;
 mod roles;
 
@@ -46,8 +48,17 @@ pub fn socket_path() -> PathBuf {
     if let Some(path) = std::env::var_os("MACHAND_SOCKET") {
         return path.into();
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join("Library/Application Support/MacHand/daemon.sock")
+    support().join("MacHand/daemon.sock")
+}
+
+fn support() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Library/Application Support")
+}
+
+/// Where somebody may listen who shows the acts.
+#[cfg(target_os = "macos")]
+fn hands_path() -> PathBuf {
+    support().join("PaperHands/hands.sock")
 }
 
 fn main() -> ExitCode {
