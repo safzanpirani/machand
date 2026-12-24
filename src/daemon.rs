@@ -1,11 +1,12 @@
 //! The daemon: one owner-only socket, one request per connection turn, one engine.
 
-use crate::mac::ax::Ax;
+use crate::mac::ax::{Ax, Watcher};
 use crate::front;
-use crate::mac::engine::{Engine, front_begin, front_look, front_step, launch, wait_change};
+use crate::mac::engine::{Engine, front_begin, front_look, front_step, launch, leave_opened, settle, wait_change};
 use crate::mac::{input, screen};
 use crate::socket_path;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -86,6 +87,57 @@ fn answer(request: Value) -> (Value, Vec<u8>) {
     let id = request["id"].as_u64().unwrap_or(0);
     let took = || start.elapsed().as_millis() as u64;
     front_begin();
+    if request["op"]["method"] == "multi" {
+        let reply = match multi(&request, deadline) {
+            Ok(replies) => json!({"id": id, "ok": true, "elapsed_ms": took(), "result": {"kind": "multi", "replies": replies}}),
+            Err(e) => json!({"id": id, "ok": false, "elapsed_ms": took(), "error": e}),
+        };
+        return (reply, Vec::new());
+    }
+    one(request, start, deadline)
+}
+
+/// The most requests in one `multi`.
+const MULTI: usize = 16;
+
+/// Several requests in one, in order, until one fails. A `settle` among them waits for the reaction to those before it.
+fn multi(request: &Value, deadline: Instant) -> Done<Vec<Value>> {
+    let bad = |what: &str| RpcError::new(ErrorCode::InvalidRequest, format!("multi {what}; nothing was sent"));
+    let ops = request["op"]["requests"].as_array().filter(|a| (1..=MULTI).contains(&a.len())).ok_or_else(|| bad("needs 1 to 16 requests"))?;
+    if ops.iter().any(|op| matches!(op["method"].as_str(), None | Some("multi" | "capture"))) {
+        return Err(bad("takes no capture and no multi"));
+    }
+    let watched = ops.iter().find(|op| op["method"] == "settle").and_then(|op| op["hwnd"].as_u64());
+    // Watching starts before the first step, so that no reaction is missed.
+    let app = watched.and_then(|hwnd| locked_engine().app(hwnd).ok());
+    let events = Cell::new(0);
+    let watcher = app.as_ref().and_then(|app| Watcher::new(app, &events));
+    leave_opened(watched.is_some());
+    let mut replies = Vec::with_capacity(ops.len());
+    for op in ops {
+        let start = Instant::now();
+        let reply = if op["method"] == "settle" {
+            let ms = |name: &str, default: u64| Duration::from_millis(op[name].as_u64().unwrap_or(default).min(60_000));
+            let limit = ms("timeout_ms", 1_200).min(deadline.saturating_duration_since(start));
+            json!({"ok": true, "result": settle(watcher.as_ref(), &events, ms("first_ms", 800), ms("quiet_ms", 120), limit)})
+        } else {
+            let mut single = request.clone();
+            single["op"] = op.clone();
+            one(single, start, deadline).0
+        };
+        let failed = reply["ok"] != true;
+        replies.push(reply);
+        if failed {
+            break;
+        }
+    }
+    leave_opened(false);
+    Ok(replies)
+}
+
+fn one(request: Value, start: Instant, deadline: Instant) -> (Value, Vec<u8>) {
+    let id = request["id"].as_u64().unwrap_or(0);
+    let took = || start.elapsed().as_millis() as u64;
     // Two requests the shared format does not have.
     if let Some(reply) = own_request(&request["op"], deadline) {
         let value = match reply {

@@ -90,6 +90,7 @@ fn let_settle(hwnd: u64) {
     }
 }
 
+#[derive(Clone)]
 struct Watch {
     pid: i32,
     before: HashSet<u32>,
@@ -115,11 +116,17 @@ impl Watch {
 
     /// Everything worth adding to a receipt. The person's app goes back in front.
     fn report(&self, wait: Duration) -> String {
+        // A wait follows in the same request, so what opens is seen then.
+        let later = LATER.with_borrow(Option::is_some);
+        let wait = if later { Duration::ZERO } else { wait };
         let until = Instant::now() + wait;
         let mut opened = self.opened();
         while opened.is_none() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
             opened = self.opened();
+        }
+        if later && opened.is_none() {
+            LATER.set(Some(Some(self.clone())));
         }
         let mut text = opened.map_or(String::new(), |o| format!("; {o}"));
         match front_look() {
@@ -129,6 +136,51 @@ impl Watch {
         }
         text
     }
+}
+
+thread_local! {
+    /// Set while one request also waits for its steps: the last step that has not opened anything yet.
+    static LATER: RefCell<Option<Option<Watch>>> = const { RefCell::new(None) };
+}
+
+/// Whether steps leave it to a later `settle` of the same request to see what they opened.
+pub fn leave_opened(later: bool) {
+    LATER.set(later.then_some(None));
+}
+
+/// Waits for the first reaction to the steps before it, at most `first`, and then until nothing has happened for `quiet`.
+/// `events` counts what the watched app announced since before those steps.
+pub fn settle(watcher: Option<&Watcher>, events: &std::cell::Cell<u64>, first: Duration, quiet: Duration, limit: Duration) -> serde_json::Value {
+    let start = Instant::now();
+    let (mut last, mut since, mut reacted) = (0, start, None);
+    let reason = loop {
+        let now = Instant::now();
+        if events.get() != last {
+            last = events.get();
+            since = now;
+            reacted.get_or_insert(now - start);
+        }
+        if reacted.is_none() && now - start >= first {
+            break "no_reaction";
+        }
+        if reacted.is_some() && now - since >= quiet {
+            break "quiet";
+        }
+        if now - start >= limit {
+            break "limit";
+        }
+        let next = if reacted.is_some() { since + quiet } else { start + first }.min(start + limit);
+        match watcher {
+            Some(watcher) => watcher.wait(next),
+            None => std::thread::sleep(next.saturating_duration_since(now)),
+        }
+    };
+    let opened = LATER.with_borrow_mut(|l| l.as_mut().and_then(Option::take)).and_then(|w| w.opened());
+    front_look();
+    serde_json::json!({
+        "kind": "settle", "satisfied": reason != "limit", "wake_reason": reason, "events_seen": last,
+        "first_event_ms": reacted.map(|t| t.as_millis() as u64), "opened": opened,
+    })
 }
 
 /// The front app during one request: the person's app, the apps the request uses, how often the
@@ -656,6 +708,11 @@ impl Engine {
     }
 
     // ── acting ──────────────────────────────────────────────────────────────────────────────
+
+    /// The app of a window, to watch it.
+    pub fn app(&self, hwnd: u64) -> Done<Ax> {
+        Ok(self.target(hwnd)?.app)
+    }
 
     pub fn act(&mut self, req: &ActRequest) -> Done<ResponsePayload> {
         let t = self.target(req.hwnd)?;
