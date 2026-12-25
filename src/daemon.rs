@@ -215,9 +215,9 @@ fn own_request(op: &Value, deadline: Instant) -> Option<Done<Value>> {
 /// Refuse early, and say exactly what a person has to do.
 fn ready(deadline: Instant) -> Done<()> {
     in_time(deadline)?;
-    screen::wake(deadline);
+    let waited = screen::wake(deadline);
     in_time(deadline)?;
-    if screen::locked() {
+    if waited && screen::locked() {
         return Err(RpcError::new(ErrorCode::Unsupported, "this Mac is locked, so apps cannot be read or driven")
             .hint("ask the person to unlock it"));
     }

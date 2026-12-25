@@ -124,7 +124,7 @@ Your mouse pointer never moves, your clipboard is not used, and the app in front
 
 ## Showing the acts
 
-A program can show what an agent does, for example with a hand that presses a button. It listens on the Unix socket `~/Library/Application Support/PaperHands/hands.sock`. For each request the daemon opens a connection and writes JSON, one object per line. The first object gives the process ID of the client. The daemon then sends the location of each act it can show, just before it tries the act:
+A program can show what an agent does, for example with a hand that presses a button. It listens on the Unix socket `~/Library/Application Support/MacHand/show.sock`. For each request the daemon opens a connection and writes JSON, one object per line. The first object gives the process ID of the client. The daemon then sends the location of each act it can show, just before it tries the act:
 
 ```json
 {"agent":4711}

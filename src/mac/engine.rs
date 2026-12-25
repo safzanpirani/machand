@@ -259,6 +259,9 @@ pub struct Engine {
     menu_apps: Option<(Instant, Vec<(i32, String)>)>,
 }
 
+/// How long a display that fell asleep during a request may take to wake.
+const WAKE: Duration = Duration::from_secs(2);
+
 /// Everything a name can refer to, including controls scrolled out of view.
 fn whole(hwnd: u64) -> ObserveRequest {
     ObserveRequest { max_nodes: 5_000, include_offscreen: true, ..ObserveRequest::for_hwnd(hwnd) }
@@ -381,13 +384,21 @@ impl Engine {
             .and_then(screen::window)
             .ok_or_else(|| RpcError::new(ErrorCode::NotFound, format!("no window has hwnd {hwnd}")).hint("list windows again"))?;
         let app = Ax::app(win.pid);
-        let listed = app.elements("AXWindows").map_err(read_error)?;
-        let focused = ["AXFocusedWindow", "AXMainWindow"].into_iter().filter_map(|a| app.element(a));
-        // Some system prompts list no windows, but answer for what is at a point.
-        let center = win.rect.center();
-        let hit = || app.at(f64::from(center.x), f64::from(center.y))?.element("AXWindow");
-        let root = listed.into_iter().chain(focused).find(|w| w.window_id() == Some(win.id));
-        let root = root.or_else(|| hit().filter(|w| w.window_id() == Some(win.id)));
+        let look = || -> Done<Option<Ax>> {
+            let listed = app.elements("AXWindows").map_err(read_error)?;
+            let focused = ["AXFocusedWindow", "AXMainWindow"].into_iter().filter_map(|a| app.element(a));
+            // Some system prompts list no windows, but answer for what is at a point.
+            let center = win.rect.center();
+            let hit = || app.at(f64::from(center.x), f64::from(center.y))?.element("AXWindow");
+            let root = listed.into_iter().chain(focused).find(|w| w.window_id() == Some(win.id));
+            Ok(root.or_else(|| hit().filter(|w| w.window_id() == Some(win.id))))
+        };
+        let mut root = look()?;
+        // While the display sleeps, macOS gives no accessibility window its number. It may have fallen asleep since the
+        // request began. Nothing has been done to the window yet.
+        if root.is_none() && screen::wake(Instant::now() + WAKE) {
+            root = look()?;
+        }
         let Some(root) = root else {
             return Err(RpcError::new(
                 ErrorCode::NotFound,

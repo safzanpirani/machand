@@ -1,4 +1,4 @@
-//! Shows acts to somebody who draws them, such as paperhands, while that listens on its socket.
+//! Shows acts to a program that draws them, while it listens on `show.sock` beside the daemon's own socket.
 //!
 //! It hears of every act just before the act is carried out, and may take a moment to answer "go". It cannot
 //! change anything: no socket, an error, silence or a late answer only mean that the request goes on alone.

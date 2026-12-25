@@ -132,28 +132,34 @@ pub fn locked() -> bool {
 }
 
 /// Wake a sleeping display. macOS reports the session as locked while the display sleeps, even
-/// when waking needs no password. A Mac that does need one stays locked.
-pub fn wake(deadline: Instant) {
+/// when waking needs no password, and often for half a second after it. A Mac that does need one stays locked.
+/// Tells whether there was anything to wait for.
+pub fn wake(deadline: Instant) -> bool {
     let asleep = || {
         let main = unsafe { CGMainDisplayID() };
         main != 0 && unsafe { CGDisplayIsAsleep(main) } != 0
     };
-    if !asleep() {
-        return;
+    let sleeps = asleep();
+    if !sleeps && !locked() {
+        return false;
     }
-    // IOKit reuses or replaces the previous assertion ID. It expires with the display idle timer.
-    static ACTIVITY: Mutex<u32> = Mutex::new(0);
-    let give_up = deadline.min(Instant::now() + Duration::from_secs(3));
-    {
+    let give_up = deadline.min(Instant::now() + Duration::from_millis(if sleeps { 3_000 } else { 2_000 }));
+    if sleeps {
+        // IOKit reuses or replaces the previous assertion ID. It expires with the display idle timer.
+        static ACTIVITY: Mutex<u32> = Mutex::new(0);
         let mut id = ACTIVITY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let name = Cf::string("MacHand is using this Mac");
         if Instant::now() >= give_up || unsafe { IOPMAssertionDeclareUserActivity(name.raw(), 0, &mut *id) } != 0 {
-            return;
+            return true;
         }
     }
-    while Instant::now() < give_up && (asleep() || locked()) {
-        std::thread::sleep(Duration::from_millis(50).min(give_up.saturating_duration_since(Instant::now())));
+    // The display counts as awake a moment before the session counts as locked, so one good look is not enough.
+    let mut calm = 0;
+    while Instant::now() < give_up && calm < 4 {
+        calm = if asleep() || locked() { 0 } else { calm + 1 };
+        std::thread::sleep(Duration::from_millis(20).min(give_up.saturating_duration_since(Instant::now())));
     }
+    true
 }
 
 pub fn displays() -> (VirtualDesktop, Vec<DisplayInfo>) {

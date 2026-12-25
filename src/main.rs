@@ -58,7 +58,7 @@ fn support() -> PathBuf {
 /// Where somebody may listen who shows the acts.
 #[cfg(target_os = "macos")]
 fn hands_path() -> PathBuf {
-    support().join("PaperHands/hands.sock")
+    support().join("MacHand/show.sock")
 }
 
 fn main() -> ExitCode {
