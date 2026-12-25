@@ -90,6 +90,13 @@ fn let_settle(hwnd: u64) {
     }
 }
 
+/// The bubble beside a selection is no window that somebody means by the name of its app.
+fn leave_out_bubbles(windows: &mut Vec<screen::Win>) {
+    let shapes: Vec<_> = windows.iter().map(|w| (w.pid, w.layer, w.title.is_empty(), w.rect.width, w.rect.height)).collect();
+    let mut each = shapes.iter();
+    windows.retain(|_| each.next().is_some_and(|w| !front::is_bubble(w, &shapes)));
+}
+
 #[derive(Clone)]
 struct Watch {
     pid: i32,
@@ -102,9 +109,9 @@ impl Watch {
     }
 
     fn opened(&self) -> Option<String> {
-        let new = screen::windows(false)
-            .into_iter()
-            .find(|w| w.pid == self.pid && !self.before.contains(&w.id) && w.rect.width > 20)?;
+        let mut windows = screen::windows(false);
+        leave_out_bubbles(&mut windows);
+        let new = windows.into_iter().find(|w| w.pid == self.pid && !self.before.contains(&w.id) && w.rect.width > 20)?;
         *OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((new.id, Instant::now()));
         // Menus are drawn in the pop-up layers.
         Some(if new.layer >= 101 {
@@ -149,14 +156,14 @@ pub fn leave_opened(later: bool) {
 }
 
 /// Waits for the first reaction to the steps before it, at most `first`, and then until nothing has happened for `quiet`.
-/// `events` counts what the watched app announced since before those steps.
-pub fn settle(watcher: Option<&Watcher>, events: &std::cell::Cell<u64>, first: Duration, quiet: Duration, limit: Duration) -> serde_json::Value {
+/// `events` counts what the watched app announced since before those steps, `caret` the moves of a cursor or selection.
+pub fn settle(watcher: Option<&Watcher>, [events, caret]: [&std::cell::Cell<u64>; 2], first: Duration, quiet: Duration, limit: Duration) -> serde_json::Value {
     let start = Instant::now();
     let (mut last, mut since, mut reacted) = (0, start, None);
     let reason = loop {
         let now = Instant::now();
-        if events.get() != last {
-            last = events.get();
+        if events.get() + caret.get() != last {
+            last = events.get() + caret.get();
             since = now;
             reacted.get_or_insert(now - start);
         }
@@ -178,8 +185,8 @@ pub fn settle(watcher: Option<&Watcher>, events: &std::cell::Cell<u64>, first: D
     let opened = LATER.with_borrow_mut(|l| l.as_mut().and_then(Option::take)).and_then(|w| w.opened());
     front_look();
     serde_json::json!({
-        "kind": "settle", "satisfied": reason != "limit", "wake_reason": reason, "events_seen": last,
-        "first_event_ms": reacted.map(|t| t.as_millis() as u64), "opened": opened,
+        "kind": "settle", "satisfied": reason != "limit", "wake_reason": reason, "events_seen": events.get(),
+        "only_caret": events.get() == 0 && caret.get() > 0, "first_event_ms": reacted.map(|t| t.as_millis() as u64), "opened": opened,
     })
 }
 
@@ -310,7 +317,9 @@ impl Engine {
         let mut out = Vec::new();
         // Without Screen Recording the window list has no titles; accessibility still knows them.
         let titled = screen::can_record();
-        for mut w in screen::windows(false).into_iter().filter(normal) {
+        let mut shown = screen::windows(false);
+        leave_out_bubbles(&mut shown);
+        for mut w in shown.into_iter().filter(normal) {
             if !titled && w.title.is_empty() {
                 let windows = Ax::app(w.pid).elements("AXWindows").unwrap_or_default();
                 let window = windows.iter().find(|a| a.window_id() == Some(w.id));
@@ -1752,9 +1761,9 @@ pub fn wait_change(engine: &Mutex<Engine>, req: &WaitChangeRequest) -> Done<Resp
     let start = Instant::now();
     let deadline = start + Duration::from_millis(req.timeout_ms.min(600_000));
     let app = lock().target(req.hwnd)?.app;
-    let events = std::cell::Cell::new(0u64);
-    let watcher = Watcher::new(&app, &events);
-    let seen = || events.get();
+    let (events, caret) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
+    let watcher = Watcher::new(&app, &events, &caret);
+    let seen = || events.get() + caret.get();
     let mut quiet_since = Instant::now();
     let mut last = 0;
     loop {

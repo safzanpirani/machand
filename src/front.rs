@@ -1,4 +1,4 @@
-//! Whether the person's app gets the front back from an app that took it during a request.
+//! Whether the person's app gets the front back from an app that took it during a request, and which windows count.
 
 use winhand_proto::protocol::{ActionKind, WindowStateOp};
 
@@ -32,6 +32,17 @@ pub fn give_back(look: &Look) -> Option<i32> {
 /// Whether an action asks for its app to come to the front.
 pub fn asks_focus(kind: &ActionKind) -> bool {
     matches!(kind, ActionKind::WindowState { state: WindowStateOp::Focus })
+}
+
+/// A window on the screen: its process, layer, whether it has no title, width and height.
+pub type Shape = (i32, i64, bool, i32, i32);
+
+/// The bubble that macOS lays beside selected text for Writing Tools (53 by 48 points). It is a window of the app, in
+/// front of the one with the text, and would be taken for the app's window by everybody who names only the app.
+pub fn is_bubble(window: &Shape, all: &[Shape]) -> bool {
+    let small = |w: &Shape| w.3 <= 64 && w.4 <= 64;
+    let (pid, layer, untitled, ..) = *window;
+    untitled && layer == 0 && small(window) && all.iter().any(|w| w.0 == pid && w.1 == 0 && !small(w))
 }
 
 #[cfg(test)]
@@ -68,5 +79,18 @@ mod tests {
         assert!(asks_focus(&ActionKind::WindowState { state: WindowStateOp::Focus }));
         assert!(!asks_focus(&ActionKind::WindowState { state: WindowStateOp::Minimize }));
         assert!(!asks_focus(&ActionKind::TypeText { text: "x".into() }));
+    }
+
+    #[test]
+    fn a_bubble_beside_the_selection_is_not_the_window() {
+        let (text, bubble, other) = ((7, 0, false, 586, 488), (7, 0, true, 53, 48), (8, 0, true, 53, 48));
+        let all = [bubble, text, other];
+        assert!(is_bubble(&bubble, &all));
+        assert!(!is_bubble(&text, &all));
+        // All that this app shows.
+        assert!(!is_bubble(&other, &all));
+        // A small window with a name, and a menu.
+        assert!(!is_bubble(&(7, 0, false, 53, 48), &all));
+        assert!(!is_bubble(&(7, 101, true, 60, 24), &all));
     }
 }

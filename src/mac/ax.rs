@@ -396,17 +396,18 @@ pub struct Watcher<'a> {
     /// Keeps the notifications registered.
     _observer: Cf,
     source: Cf,
-    _count: &'a Cell<u64>,
+    _counts: [&'a Cell<u64>; 2],
 }
 
 extern "C" fn on_change(_: AXObserverRef, _: CFTypeRef, _: CFTypeRef, count: *mut c_void) {
-    // SAFETY: the counter given to `Watcher::new` outlives the watcher, and this runs on its thread.
+    // SAFETY: the counters given to `Watcher::new` outlive the watcher, and this runs on its thread.
     let count = unsafe { &*count.cast::<Cell<u64>>() };
     count.set(count.get() + 1);
 }
 
 impl<'a> Watcher<'a> {
-    pub fn new(app: &Ax, count: &'a Cell<u64>) -> Option<Self> {
+    /// `count` counts what changed, `caret` how often only a cursor or a selection in a text moved.
+    pub fn new(app: &Ax, count: &'a Cell<u64>, caret: &'a Cell<u64>) -> Option<Self> {
         let mut raw = std::ptr::null();
         check(unsafe { AXObserverCreate(app.pid()?, on_change, &mut raw) }).ok()?;
         let observer = unsafe { Cf::owned(raw) }?;
@@ -426,7 +427,9 @@ impl<'a> Watcher<'a> {
             "AXMenuClosed",
             "AXLiveRegionChanged",
             "AXExpandedChanged",
+            "AXSelectedTextChanged",
         ] {
+            let count = if name == "AXSelectedTextChanged" { caret } else { count };
             let name = Cf::string(name);
             let status = unsafe { AXObserverAddNotification(observer.raw(), app.0.raw(), name.raw(), std::ptr::from_ref(count).cast_mut().cast()) };
             if check(status) == Err(AxFailure::NoAnswer) {
@@ -435,7 +438,7 @@ impl<'a> Watcher<'a> {
         }
         let source = unsafe { Cf::borrowed(AXObserverGetRunLoopSource(observer.raw())) }?;
         unsafe { CFRunLoopAddSource(CFRunLoopGetCurrent(), source.raw(), kCFRunLoopDefaultMode) };
-        Some(Self { _observer: observer, source, _count: count })
+        Some(Self { _observer: observer, source, _counts: [count, caret] })
     }
 
     /// Run this thread's loop until a change arrives or `until` passes.

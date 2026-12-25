@@ -139,8 +139,8 @@ fn multi(mut request: Value, deadline: Instant) -> Done<Vec<Value>> {
     } else {
         None
     };
-    let events = Cell::new(0);
-    let watcher = app.as_ref().and_then(|app| Watcher::new(app, &events));
+    let (events, caret) = (Cell::new(0), Cell::new(0));
+    let watcher = app.as_ref().and_then(|app| Watcher::new(app, &events, &caret));
     leave_opened(watched.is_some());
     let replies = crate::multi::collect(ops.iter().map(|op| {
         let start = Instant::now();
@@ -150,7 +150,7 @@ fn multi(mut request: Value, deadline: Instant) -> Done<Vec<Value>> {
         if op["method"] == "settle" {
             let ms = |name: &str, default: u64| Duration::from_millis(op[name].as_u64().unwrap_or(default).min(60_000));
             let limit = ms("timeout_ms", 1_200).min(deadline.saturating_duration_since(start));
-            let result = settle(watcher.as_ref(), &events, ms("first_ms", 800), ms("quiet_ms", 120), limit);
+            let result = settle(watcher.as_ref(), [&events, &caret], ms("first_ms", 800), ms("quiet_ms", 120), limit);
             leave_opened(false);
             json!({"ok": true, "result": result})
         } else {
