@@ -2,7 +2,7 @@
 
 use crate::mac::ax::{Ax, Watcher};
 use crate::{front, hands};
-use crate::mac::engine::{Engine, front_begin, front_look, front_step, launch, leave_opened, settle, wait_change};
+use crate::mac::engine::{Engine, awake, front_begin, front_look, front_step, launch, leave_opened, settle, wait_change};
 use crate::mac::{input, screen};
 use crate::socket_path;
 use serde_json::{Value, json};
@@ -97,7 +97,7 @@ fn answer(request: Value, client: &UnixStream) -> (Value, Vec<u8>) {
     let deadline = start + time;
     let id = request["id"].as_u64().unwrap_or(0);
     let took = || start.elapsed().as_millis() as u64;
-    front_begin();
+    front_begin(deadline);
     let path = HANDS.get_or_init(crate::hands_path);
     let _hands = hands::begin(path, &request["op"], time, |line| {
         let dir = std::fs::symlink_metadata(path.parent()?).ok()?;
@@ -215,12 +215,8 @@ fn own_request(op: &Value, deadline: Instant) -> Option<Done<Value>> {
 /// Refuse early, and say exactly what a person has to do.
 fn ready(deadline: Instant) -> Done<()> {
     in_time(deadline)?;
-    let waited = screen::wake(deadline);
+    awake(deadline)?;
     in_time(deadline)?;
-    if waited && screen::locked() {
-        return Err(RpcError::new(ErrorCode::Unsupported, "this Mac is locked, so apps cannot be read or driven")
-            .hint("ask the person to unlock it"));
-    }
     if !Ax::trusted(false) {
         return Err(RpcError::new(ErrorCode::Unauthorized, "MacHand has no Accessibility permission")
             .hint("System Settings > Privacy & Security > Accessibility: turn on MacHand"));

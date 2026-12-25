@@ -186,6 +186,8 @@ pub fn settle(watcher: Option<&Watcher>, events: &std::cell::Cell<u64>, first: D
 /// The front app during one request: the person's app, the apps the request uses, how often the
 /// front was given back, and when it was last looked at.
 struct Front {
+    /// When the request runs out.
+    deadline: Instant,
     person: Option<i32>,
     used: Vec<i32>,
     given: u8,
@@ -204,9 +206,9 @@ thread_local! {
 }
 
 /// Start a request: the app in front now is the person's.
-pub fn front_begin() {
+pub fn front_begin(deadline: Instant) {
     let person = screen::front_pid();
-    FRONT.set(Some(Front { person, used: Vec::new(), given: 0, asks_focus: false, since: Instant::now() }));
+    FRONT.set(Some(Front { deadline, person, used: Vec::new(), given: 0, asks_focus: false, since: Instant::now() }));
 }
 
 /// Start a step. A step that asks for focus may bring its app forward.
@@ -261,6 +263,16 @@ pub struct Engine {
 
 /// How long a display that fell asleep during a request may take to wake.
 const WAKE: Duration = Duration::from_secs(2);
+
+/// Wake a sleeping display, and refuse when the Mac is locked. Tells whether there was anything to wait for.
+pub fn awake(deadline: Instant) -> Done<bool> {
+    let waited = screen::wake(deadline);
+    if waited && screen::locked() {
+        return Err(RpcError::new(ErrorCode::Unsupported, "this Mac is locked, so apps cannot be read or driven")
+            .hint("ask the person to unlock it"));
+    }
+    Ok(waited)
+}
 
 /// Everything a name can refer to, including controls scrolled out of view.
 fn whole(hwnd: u64) -> ObserveRequest {
@@ -396,7 +408,11 @@ impl Engine {
         let mut root = look()?;
         // While the display sleeps, macOS gives no accessibility window its number. It may have fallen asleep since the
         // request began. Nothing has been done to the window yet.
-        if root.is_none() && screen::wake(Instant::now() + WAKE) {
+        let deadline = FRONT.with_borrow(|f| f.as_ref().map_or_else(Instant::now, |f| f.deadline));
+        if root.is_none() && awake(deadline.min(Instant::now() + WAKE))? {
+            if Instant::now() >= deadline {
+                return fail(ErrorCode::Timeout, "request expired while the display woke; nothing was done");
+            }
             root = look()?;
         }
         let Some(root) = root else {
