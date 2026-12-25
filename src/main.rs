@@ -34,7 +34,8 @@ Usage:
   machand version [--json]
 
 Requests use the winhand protocol, version 3: windows, observe, find, act, batch, wait_change,
-capture. Three more: {\"method\":\"menu\",\"window\":{\"process\":\"TextEdit\"},\"path\":[\"File\",\"New\"]},
+capture. Four more: {\"method\":\"menu\",\"window\":{\"process\":\"TextEdit\"},\"path\":[\"File\",\"New\"]},
+{\"method\":\"raise\",\"window\":{\"title\":\"Notes\"}}, which puts a window right behind the app in front,
 {\"method\":\"permissions\"} and {\"method\":\"multi\",\"requests\":[...]}: up to 16 requests in one, in order, until one
 fails. In a multi, {\"method\":\"settle\",\"hwnd\":N,\"first_ms\":800,\"quiet_ms\":120,\"timeout_ms\":1200} waits for the
 first reaction to the requests before it and then for quiet; wake_reason is quiet, no_reaction or limit.

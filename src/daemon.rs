@@ -194,6 +194,15 @@ fn own_request(op: &Value, deadline: Instant) -> Option<Done<Value>> {
             let recording = screen::can_record() || (ask && screen::request_recording());
             Some(Ok(json!({"kind": "permissions", "accessibility": accessibility, "screen_recording": recording, "locked": screen::locked()})))
         }
+        "raise" => Some((|| {
+            ready(deadline)?;
+            let window: Option<WindowSelector> = serde_json::from_value(op["window"].clone()).unwrap_or(None);
+            let mut engine = locked_engine();
+            let (hwnd, _) = engine.resolve(op["hwnd"].as_u64().unwrap_or(0), window.as_ref())?;
+            in_time(deadline)?;
+            let raised = engine.raise(hwnd)?;
+            Ok(json!({"kind": "raise", "hwnd": hwnd, "raised": raised}))
+        })()),
         "menu" => Some((|| {
             ready(deadline)?;
             let path: Vec<String> = serde_json::from_value(op["path"].clone())

@@ -1052,6 +1052,17 @@ impl Engine {
         Ok(ResponsePayload::FocusWindow { hwnd, title: t.title })
     }
 
+    /// Puts a window behind those of the app in front and above all others; the keyboard stays where it is. A window
+    /// of the front app itself would cover what the person works in, so that one is left alone: false.
+    pub fn raise(&mut self, hwnd: u64) -> Done<bool> {
+        let t = self.target(hwnd)?;
+        if screen::front_pid() == Some(t.pid) {
+            return Ok(false);
+        }
+        t.root.perform("AXRaise").map_err(|e| RpcError::new(ErrorCode::Unsupported, format!("the window does not allow this: {e}")))?;
+        Ok(true)
+    }
+
     /// Run one of an app's menu commands by its titles, without opening the menu.
     pub fn menu(&mut self, hwnd: u64, path: &[String]) -> Done<String> {
         let t = self.target(hwnd)?;
