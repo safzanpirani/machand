@@ -124,16 +124,16 @@ Your mouse pointer never moves, your clipboard is not used, and the app in front
 
 ## Showing the acts
 
-A program of yours can show what an agent does, for example with a hand that presses the button. It listens on the Unix socket `~/Library/Application Support/PaperHands/hands.sock`. For each request the daemon opens a line to it and writes JSON, one object per line. The first one names the process that sent the request. After that comes one for every act, just before the act is carried out:
+A program can show what an agent does, for example with a hand that presses a button. It listens on the Unix socket `~/Library/Application Support/PaperHands/hands.sock`. For each request the daemon opens a connection and writes JSON, one object per line. The first object gives the process ID of the client. The daemon then sends the location of each act it can show, just before it tries the act:
 
 ```json
 {"agent":4711}
 {"act":"press","window":812,"x":640,"y":360,"width":90,"ms":500}
 ```
 
-`act` is `press`, `toggle`, `type`, `scroll_up` or `scroll_down`. `x` and `y` are the middle of the control on the screen. The daemon then waits up to `ms` milliseconds for one byte of any value. This is at most half a second for one act and four seconds for one request, and at most a third of the request's time limit. After an error or a late answer the daemon asks no more in that request. The acts, their order and the answers stay the same.
+`act` is `press`, `toggle`, `type`, `scroll_up` or `scroll_down`. `x` and `y` give the point on the screen or the last known center of the control. The daemon waits up to `ms` milliseconds for one byte of any value. It allows at most half a second per act, four seconds per request and a third of the request's time limit. It stops asking after an error or a late answer. The wait counts toward the request deadline. Other requests can run in the meantime, so the window or its controls may change.
 
-Typed text is not sent, nor how long it is. Menu commands, keys and controls that no listing has shown yet are not told. The socket has to be a real one that belongs to your user. Without it a request costs a few microseconds more.
+The daemon sends neither typed text nor its length. It skips menu commands, keys, controls it has not listed, fields it treats as passwords and acts during secure input. The socket and its directory must belong to your user. Neither may be a symbolic link, and other users must not have write access to the directory. Without the socket the daemon checks the path once per request.
 
 ## Permissions and safety
 

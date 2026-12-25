@@ -654,14 +654,23 @@ impl Engine {
 
     /// Where an act will land, by what is known already: no app is asked and nothing is listed.
     pub fn place(&self, hwnd: u64, target: &ElementTarget, kind: &ActionKind) -> Option<Rect> {
+        if input::secure() {
+            return None;
+        }
         let window = screen::window(u32::try_from(hwnd).ok()?)?.rect;
         let (epoch, index) = match target {
-            ElementTarget::Point { x, y, .. } => return Some(Rect::new(window.x + x, window.y + y, 0, 0)).filter(|r| window.contains(r.center())),
+            ElementTarget::Point { x, y, .. } => return Some(Rect::new(window.x.checked_add(*x)?, window.y.checked_add(*y)?, 0, 0)).filter(|r| window.contains(r.center())),
             ElementTarget::Focused => return matches!(kind, ActionKind::Scroll { .. }).then_some(window),
             ElementTarget::Token { token, .. } => SnapshotToken::parse(token).map(|t| (t.epoch, t.index))?,
             ElementTarget::Locator { .. } => self.pick_listed(hwnd, target).ok().map(|(epoch, node)| (epoch, node.index))?,
         };
-        let listed = |index| self.ledger.resolve(hwnd, SnapshotToken { epoch, index }).ok().map(|n| n.rect);
+        let listed = |index| {
+            let node = self.ledger.resolve(hwnd, SnapshotToken { epoch, index }).ok()?;
+            if matches!(node.role.as_str(), "Edit" | "ComboBox") && matches!(node.class_name.as_deref(), None | Some(roles::SECURE)) {
+                return None;
+            }
+            Some(node.rect)
+        };
         // The window may have moved since it was listed.
         let (at, before) = (listed(index)?, listed(0)?);
         let now = Rect::new(at.x + window.x - before.x, at.y + window.y - before.y, at.width, at.height);

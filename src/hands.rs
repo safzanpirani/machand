@@ -18,8 +18,6 @@ const PER_ACT: Duration = Duration::from_millis(500);
 const PER_REQUEST: Duration = Duration::from_secs(4);
 /// Less time than this is not worth a drawing.
 const LEAST: Duration = Duration::from_millis(80);
-/// A client gives up two seconds after the time it gave the request.
-const SPARE: Duration = Duration::from_millis(1_500);
 
 struct Hands {
     line: UnixStream,
@@ -33,7 +31,6 @@ struct Hands {
 thread_local! {
     /// A request runs on one thread from start to end.
     static HANDS: RefCell<Option<Hands>> = const { RefCell::new(None) };
-    static WAITED: RefCell<Duration> = const { RefCell::new(Duration::ZERO) };
 }
 
 /// Hangs up when the request is over.
@@ -42,7 +39,6 @@ pub struct Request;
 impl Drop for Request {
     fn drop(&mut self) {
         HANDS.set(None);
-        WAITED.set(Duration::ZERO);
     }
 }
 
@@ -53,12 +49,13 @@ pub fn begin(path: &Path, op: &Value, time: Duration, agent: impl FnOnce(&UnixSt
         if !info.file_type().is_socket() || info.uid() != unsafe { getuid() } {
             return None;
         }
+        let until = Instant::now() + time / 2;
         let mut line = UnixStream::connect(path).ok()?;
         let agent = agent(&line)?;
         line.set_write_timeout(Some(LEAST)).ok()?;
         // Also without an act: a hand that plays while its agent rests stops now.
         tell(&mut line, &json!({"agent": agent}))?;
-        Some(Hands { line, acts: acts(op), left: PER_REQUEST.min(time / 3), until: Instant::now() + time / 2 })
+        Some(Hands { line, acts: acts(op), left: PER_REQUEST.min(time / 3), until })
     };
     HANDS.set(hands());
     Request
@@ -105,26 +102,23 @@ pub fn show(kind: &ActionKind, place: impl FnOnce() -> Option<(u64, Rect)>) {
         }
         let Some((act, (window, at))) = gesture(kind).and_then(|act| Some((act, place()?))) else { return };
         let start = Instant::now();
+        if start + share > hands.until {
+            return;
+        }
         let mut go = || {
             let center = at.center();
             tell(&mut hands.line, &json!({"act": act, "window": window, "x": center.x, "y": center.y, "width": at.width, "ms": share.as_millis() as u64}))?;
-            hands.line.set_read_timeout(Some(share.saturating_sub(start.elapsed()).max(Duration::from_millis(1)))).ok()?;
+            hands.line.set_read_timeout(Some(share.checked_sub(start.elapsed())?)).ok()?;
             // One byte, whatever it is. An answer to an earlier act cannot be among them: who is late once is not asked again.
             (hands.line.read(&mut [0]).ok()? == 1).then_some(())
         };
         let went = go().is_some();
         let took = start.elapsed();
         hands.left = hands.left.saturating_sub(took);
-        WAITED.with_borrow_mut(|w| *w += took);
-        if !went {
+        if !went || took > share {
             *slot = None;
         }
     });
-}
-
-/// How much later a request may end because its acts were shown.
-pub fn waited() -> Duration {
-    WAITED.with_borrow(|w| (*w).min(SPARE))
 }
 
 #[cfg(test)]
@@ -193,7 +187,6 @@ mod tests {
         for _ in 0..1_000 {
             let _hands = begin(&none, &json!({"method": "act"}), TIME, |_| panic!("nobody is there"));
             show(&ActionKind::Invoke, || panic!("nobody asks for a place"));
-            assert_eq!(waited(), Duration::ZERO);
         }
         assert!(start.elapsed() < Duration::from_millis(100), "{:?} for 1000 requests", start.elapsed());
     }
@@ -295,7 +288,6 @@ mod tests {
         show(&ActionKind::Invoke, || None);
         show(&ActionKind::Hotkey { keys: vec!["enter".into()] }, || panic!("has no place"));
         assert!(start.elapsed() < LEAST);
-        assert_eq!(waited(), Duration::ZERO);
         drop(hands);
         assert_eq!(heard.recv().unwrap(), json!({"agent": 7}));
         assert!(heard.try_recv().is_err());
@@ -321,12 +313,22 @@ mod tests {
     }
 
     #[test]
-    fn a_request_gets_back_the_time_its_acts_were_shown() {
-        let at = path();
-        let _heard = draw(&at, |_| Does::Silent);
-        let _hands = begin(&at, &json!({"method": "act"}), TIME, |_| Some(7));
-        show(&ActionKind::Invoke, || Some((9, Rect::new(0, 0, 2, 2))));
-        assert!(waited() >= PER_ACT && waited() <= SPARE);
-        std::fs::remove_file(at).unwrap();
+    fn a_peer_that_never_reads_or_sends_extra_bytes_cannot_hold_the_request() {
+        for flood in [false, true] {
+            let at = path();
+            let door = UnixListener::bind(&at).unwrap();
+            let peer = std::thread::spawn(move || {
+                let mut line = door.accept().unwrap().0;
+                if flood {
+                    let _ = line.write_all(&[0xff; 4096]);
+                }
+                line
+            });
+            let (done, took) = carry_out(&at, 64, TIME);
+            assert_eq!(done, all(64));
+            assert!(took < PER_ACT + Duration::from_millis(200), "{took:?}");
+            drop(peer.join().unwrap());
+            std::fs::remove_file(at).unwrap();
+        }
     }
 }

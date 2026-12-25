@@ -85,7 +85,7 @@ fn client(mut stream: UnixStream) {
 }
 
 fn in_time(deadline: Instant) -> Done<()> {
-    if Instant::now() >= deadline + hands::waited() {
+    if Instant::now() >= deadline {
         return Err(RpcError::new(ErrorCode::Timeout, "request expired before this step could start"));
     }
     Ok(())
@@ -98,7 +98,14 @@ fn answer(request: Value, client: &UnixStream) -> (Value, Vec<u8>) {
     let id = request["id"].as_u64().unwrap_or(0);
     let took = || start.elapsed().as_millis() as u64;
     front_begin();
-    let _hands = hands::begin(HANDS.get_or_init(crate::hands_path), &request["op"], time, |line| same_user(line).then(|| peer(client))?);
+    let path = HANDS.get_or_init(crate::hands_path);
+    let _hands = hands::begin(path, &request["op"], time, |line| {
+        let dir = std::fs::symlink_metadata(path.parent()?).ok()?;
+        if !dir.is_dir() || dir.uid() != unsafe { getuid() } || dir.mode() & 0o022 != 0 || !same_user(line) {
+            return None;
+        }
+        peer(client)
+    });
     if request["op"]["method"] == "multi" {
         let reply = match multi(request, deadline) {
             Ok(replies) => {
@@ -271,9 +278,9 @@ fn run(op: &RequestOp, others: &mut Vec<WindowMatch>, deadline: Instant) -> Done
                 RequestOp::Find(r) => plain(step(&BatchStep::Find(r.clone()), 0, others, deadline)?),
                 RequestOp::WaitChange(r) => plain(step(&BatchStep::Wait(r.clone()), 0, others, deadline)?),
                 RequestOp::Act(r) => {
-                    show(r.hwnd, r.window.as_ref(), &r.target, &r.kind);
                     let mut engine = locked_engine();
                     let hwnd = pick(&mut engine, r.hwnd, r.window.as_ref(), others)?;
+                    let mut engine = before_act(engine, hwnd, &r.target, &r.kind);
                     in_time(deadline)?;
                     front_step(front::asks_focus(&r.kind));
                     let done = engine.act(&ActRequest { hwnd, window: None, ..r.clone() });
@@ -293,21 +300,19 @@ fn pick(engine: &mut Engine, hwnd: u64, window: Option<&WindowSelector>, others:
     Ok(hwnd)
 }
 
-/// Shows an act before anything of it begins. Nobody waits for the engine meanwhile, and the act then looks
-/// for its control as if nothing had been shown.
-fn show(hwnd: u64, window: Option<&WindowSelector>, target: &ElementTarget, kind: &ActionKind) {
+/// Pick the window only once. Release the engine before any socket I/O, then let act find the control as usual.
+fn before_act(engine: std::sync::MutexGuard<'static, Engine>, hwnd: u64, target: &ElementTarget, kind: &ActionKind) -> std::sync::MutexGuard<'static, Engine> {
+    let mut held = Some(engine);
     hands::show(kind, || {
-        let mut engine = locked_engine();
-        let (hwnd, _) = engine.resolve(hwnd, window).ok()?;
-        Some((hwnd, engine.place(hwnd, target, kind)?))
+        let at = held.as_ref()?.place(hwnd, target, kind)?;
+        drop(held.take());
+        Some((hwnd, at))
     });
+    held.unwrap_or_else(locked_engine)
 }
 
 /// Run one step, and give the front back if an app in use took it by itself.
 fn step(step: &BatchStep, default: u64, others: &mut Vec<WindowMatch>, deadline: Instant) -> Done<ResponsePayload> {
-    if let BatchStep::Act(a) = step {
-        show(if a.hwnd == 0 && a.window.is_none() { default } else { a.hwnd }, a.window.as_ref(), &a.target, &a.kind);
-    }
     front_step(match step {
         BatchStep::FocusWindow(_) => true,
         BatchStep::Act(a) => front::asks_focus(&a.kind),
@@ -348,7 +353,7 @@ fn run_step(step: &BatchStep, default: u64, others: &mut Vec<WindowMatch>, deadl
         BatchStep::Launch(r) => launch(engine(), r, deadline),
         BatchStep::Act(a) => {
             let hwnd = window(a.hwnd, a.window.as_ref())?;
-            let mut engine = locked_engine();
+            let mut engine = before_act(locked_engine(), hwnd, &a.target, &a.kind);
             in_time(deadline)?;
             let done = engine.act(&ActRequest {
                 hwnd,
