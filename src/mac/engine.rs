@@ -90,11 +90,21 @@ fn let_settle(hwnd: u64) {
     }
 }
 
+fn ax_window(w: &screen::Win) -> Option<Ax> {
+    Ax::app(w.pid).elements("AXWindows").unwrap_or_default().into_iter().find(|a| a.window_id() == Some(w.id))
+}
+
 /// The bubble beside a selection is no window that somebody means by the name of its app.
 fn leave_out_bubbles(windows: &mut Vec<screen::Win>) {
     let shapes: Vec<_> = windows.iter().map(|w| (w.pid, w.layer, w.title.is_empty(), w.rect.width, w.rect.height)).collect();
     let mut each = shapes.iter();
-    windows.retain(|_| each.next().is_some_and(|w| !front::is_bubble(w, &shapes)));
+    windows.retain(|w| !(each.next().is_some_and(|shape| front::may_be_bubble(shape, &shapes)) && offers_writing_tools(w)));
+}
+
+/// Whether the button of Writing Tools is all that a window has. Its internal name is the same in every language.
+fn offers_writing_tools(w: &screen::Win) -> bool {
+    let inside = ax_window(w).and_then(|a| a.elements("AXChildren").ok()).unwrap_or_default();
+    inside.iter().any(|el| ["AXIdentifier", "AXTitle", "AXDescription"].iter().any(|name| el.text(name).as_deref() == Some("affordance")))
 }
 
 #[derive(Clone)]
@@ -110,8 +120,9 @@ impl Watch {
 
     fn opened(&self) -> Option<String> {
         let mut windows = screen::windows(false);
+        windows.retain(|w| w.pid == self.pid);
         leave_out_bubbles(&mut windows);
-        let new = windows.into_iter().find(|w| w.pid == self.pid && !self.before.contains(&w.id) && w.rect.width > 20)?;
+        let new = windows.into_iter().find(|w| !self.before.contains(&w.id) && w.rect.width > 20)?;
         *OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((new.id, Instant::now()));
         // Menus are drawn in the pop-up layers.
         Some(if new.layer >= 101 {
@@ -321,9 +332,7 @@ impl Engine {
         leave_out_bubbles(&mut shown);
         for mut w in shown.into_iter().filter(normal) {
             if !titled && w.title.is_empty() {
-                let windows = Ax::app(w.pid).elements("AXWindows").unwrap_or_default();
-                let window = windows.iter().find(|a| a.window_id() == Some(w.id));
-                w.title = window.and_then(|a| a.text("AXTitle")).unwrap_or_default();
+                w.title = ax_window(&w).and_then(|a| a.text("AXTitle")).unwrap_or_default();
             }
             let fg = !front_seen && Some(w.pid) == front;
             front_seen |= fg;

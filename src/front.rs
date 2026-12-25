@@ -39,10 +39,11 @@ pub type Shape = (i32, i64, bool, i32, i32);
 
 /// The bubble that macOS lays beside selected text for Writing Tools (53 by 48 points). It is a window of the app, in
 /// front of the one with the text, and would be taken for the app's window by everybody who names only the app.
-pub fn is_bubble(window: &Shape, all: &[Shape]) -> bool {
-    let small = |w: &Shape| w.3 <= 64 && w.4 <= 64;
-    let (pid, layer, untitled, ..) = *window;
-    untitled && layer == 0 && small(window) && all.iter().any(|w| w.0 == pid && w.1 == 0 && !small(w))
+/// Small palettes look the same from outside, so what is in it decides.
+pub fn may_be_bubble(window: &Shape, all: &[Shape]) -> bool {
+    let (pid, layer, untitled, width, height) = *window;
+    untitled && layer == 0 && width <= 80 && height <= 80
+        && all.iter().any(|w| w.0 == pid && w.1 == 0 && w.3 > 80 && w.4 > 80)
 }
 
 #[cfg(test)]
@@ -85,12 +86,15 @@ mod tests {
     fn a_bubble_beside_the_selection_is_not_the_window() {
         let (text, bubble, other) = ((7, 0, false, 586, 488), (7, 0, true, 53, 48), (8, 0, true, 53, 48));
         let all = [bubble, text, other];
-        assert!(is_bubble(&bubble, &all));
-        assert!(!is_bubble(&text, &all));
+        assert!(may_be_bubble(&bubble, &all));
+        assert!(!may_be_bubble(&text, &all));
         // All that this app shows.
-        assert!(!is_bubble(&other, &all));
+        assert!(!may_be_bubble(&other, &all));
         // A small window with a name, and a menu.
-        assert!(!is_bubble(&(7, 0, false, 53, 48), &all));
-        assert!(!is_bubble(&(7, 101, true, 60, 24), &all));
+        assert!(!may_be_bubble(&(7, 0, false, 53, 48), &all));
+        assert!(!may_be_bubble(&(7, 101, true, 60, 24), &all));
+        // A pop-up list, and a bar as the only other window.
+        assert!(!may_be_bubble(&(7, 0, true, 120, 60), &all));
+        assert!(!may_be_bubble(&bubble, &[bubble, (7, 0, true, 120, 12)]));
     }
 }
