@@ -6,7 +6,7 @@ use super::{input, screen};
 use crate::{front, keys};
 use crate::roles::{self, Press, common_role, opens_menu, press_of};
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -90,20 +90,31 @@ fn let_settle(hwnd: u64) {
     }
 }
 
-fn ax_window(w: &screen::Win) -> Option<Ax> {
-    Ax::app(w.pid).elements("AXWindows").unwrap_or_default().into_iter().find(|a| a.window_id() == Some(w.id))
+/// How long an app may take to list its windows before it counts as frozen.
+const LIST_WAIT: Duration = Duration::from_millis(500);
+
+/// The accessibility windows of the apps in one look. Each app is asked once, so a frozen one with many windows costs one wait.
+type Asked = HashMap<i32, Vec<Ax>>;
+
+fn ax_window(w: &screen::Win, asked: &mut Asked) -> Option<Ax> {
+    let windows = asked.entry(w.pid).or_insert_with(|| {
+        let app = Ax::app(w.pid);
+        app.set_timeout(LIST_WAIT);
+        app.elements("AXWindows").unwrap_or_default()
+    });
+    windows.iter().find(|a| a.window_id() == Some(w.id)).cloned()
 }
 
 /// The bubble beside a selection is no window that somebody means by the name of its app.
-fn leave_out_bubbles(windows: &mut Vec<screen::Win>) {
+fn leave_out_bubbles(windows: &mut Vec<screen::Win>, asked: &mut Asked) {
     let shapes: Vec<_> = windows.iter().map(|w| (w.pid, w.layer, w.title.is_empty(), w.rect.width, w.rect.height)).collect();
     let mut each = shapes.iter();
-    windows.retain(|w| !(each.next().is_some_and(|shape| front::may_be_bubble(shape, &shapes)) && offers_writing_tools(w)));
+    windows.retain(|w| !(each.next().is_some_and(|shape| front::may_be_bubble(shape, &shapes)) && offers_writing_tools(w, asked)));
 }
 
 /// Whether the button of Writing Tools is all that a window has. Its internal name is the same in every language.
-fn offers_writing_tools(w: &screen::Win) -> bool {
-    let inside = ax_window(w).and_then(|a| a.elements("AXChildren").ok()).unwrap_or_default();
+fn offers_writing_tools(w: &screen::Win, asked: &mut Asked) -> bool {
+    let inside = ax_window(w, asked).and_then(|a| a.elements("AXChildren").ok()).unwrap_or_default();
     inside.iter().any(|el| ["AXIdentifier", "AXTitle", "AXDescription"].iter().any(|name| el.text(name).as_deref() == Some("affordance")))
 }
 
@@ -121,7 +132,7 @@ impl Watch {
     fn opened(&self) -> Option<String> {
         let mut windows = screen::windows(false);
         windows.retain(|w| w.pid == self.pid);
-        leave_out_bubbles(&mut windows);
+        leave_out_bubbles(&mut windows, &mut Asked::new());
         let new = windows.into_iter().find(|w| !self.before.contains(&w.id) && w.rect.width > 20)?;
         *OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((new.id, Instant::now()));
         // Menus are drawn in the pop-up layers.
@@ -329,10 +340,11 @@ impl Engine {
         // Without Screen Recording the window list has no titles; accessibility still knows them.
         let titled = screen::can_record();
         let mut shown = screen::windows(false);
-        leave_out_bubbles(&mut shown);
+        let mut asked = Asked::new();
+        leave_out_bubbles(&mut shown, &mut asked);
         for mut w in shown.into_iter().filter(normal) {
             if !titled && w.title.is_empty() {
-                w.title = ax_window(&w).and_then(|a| a.text("AXTitle")).unwrap_or_default();
+                w.title = ax_window(&w, &mut asked).and_then(|a| a.text("AXTitle")).unwrap_or_default();
             }
             let fg = !front_seen && Some(w.pid) == front;
             front_seen |= fg;
@@ -372,6 +384,8 @@ impl Engine {
                     let app = Ax::app(pid);
                     app.set_timeout(Duration::from_millis(200));
                     let has = app.element("AXExtrasMenuBar").is_some_and(|bar| {
+                        // A limit counts for one element only.
+                        bar.set_timeout(Duration::from_millis(200));
                         bar.elements("AXChildren").is_ok_and(|items| !items.is_empty())
                     });
                     has.then_some((pid, name))
