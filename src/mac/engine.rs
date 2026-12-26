@@ -924,9 +924,10 @@ impl Engine {
                 let (el, node) = self.locate(t.hwnd, &req.target)?;
                 let name = if el.settable("AXDisclosing") { "AXDisclosing" } else { "AXExpanded" };
                 let triangle = el.text("AXRole").as_deref() == Some("AXDisclosureTriangle");
-                // A triangle says it like a box does.
+                // A triangle says it like a box does. In a web page it may have only the flag.
                 let state = || {
-                    if triangle { box_state(&el).map(|v| v != 0) } else { el.flag(name).or_else(|| el.flag("AXDisclosing")) }
+                    let boxed = if triangle { box_state(&el).map(|v| v != 0) } else { None };
+                    boxed.or_else(|| el.flag(name)).or_else(|| el.flag("AXDisclosing"))
                 };
                 let before = state();
                 if before == Some(open) {
