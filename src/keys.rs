@@ -107,11 +107,24 @@ pub enum Typing {
     Keys,
 }
 
+/// Whether a control with this role shows the text that is typed into it.
+pub fn is_text_field(role: &str) -> bool {
+    matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox")
+}
+
 /// Anything but a text field may hear only the first character of an event, so it gets one key
 /// per character.
 pub fn typing(role: &str, has_text_range: bool) -> Typing {
-    let text_field = matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox");
-    if text_field && has_text_range { Typing::Chunks } else { Typing::Keys }
+    if is_text_field(role) && has_text_range { Typing::Chunks } else { Typing::Keys }
+}
+
+/// How many characters a field took when it took only the beginning of `text`: a page may allow no more. White space
+/// does not count, because fields change it. None when all of it arrived, or when the field made something else of it.
+pub fn cut_off(old: &str, now: &str, text: &str) -> Option<usize> {
+    let bare = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let (old, now, text) = (bare(old), bare(now), bare(text));
+    let came = now.strip_prefix(&old)?;
+    (!came.is_empty() && came.len() < text.len() && text.starts_with(came)).then(|| came.chars().count())
 }
 
 /// Which of a menu's titles is meant. The dots may be left out, unless they are all that tells two commands apart:
@@ -202,6 +215,20 @@ mod tests {
         assert_eq!(at("Find"), Some(4));
         assert_eq!(at("Save as"), Some(5));
         assert_eq!(at("Print"), None);
+    }
+
+    #[test]
+    fn text_that_a_field_cut_off_is_not_all_typed() {
+        assert_eq!(cut_off("", "Hello wo", "Hello world"), Some(7));
+        assert_eq!(cut_off("Dear A,\n", "Dear A,\nthan", "thanks"), Some(4));
+        // All of it, also with more after it or other white space.
+        assert_eq!(cut_off("old", "old new", " new"), None);
+        assert_eq!(cut_off("$ ", "$ ls\na b", "ls\n"), None);
+        assert_eq!(cut_off("", "a\u{a0}b", "a b"), None);
+        // The editor made something else of it, the text went elsewhere than to the end, or nothing came.
+        assert_eq!(cut_off("", "so 🙂", "so :)"), None);
+        assert_eq!(cut_off("old", "newold", "new"), None);
+        assert_eq!(cut_off("old", "old", "new"), None);
     }
 
     #[test]

@@ -1623,14 +1623,44 @@ fn type_into(t: &Target, el: &Ax, text: &str) -> Done<&'static str> {
             }
         }
     }
+    // A field can select all it holds when it gets the keyboard, and the text would replace that. A field that had the
+    // keyboard before keeps its caret and selection, which may be meant.
+    let had = el.flag("AXFocused") == Some(true);
     keys_to(t, el)?;
     let typing = typing_for(el);
-    input::type_text(|| typing_pid(t, el), text, page_editor, typing).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
-    // Only a text field shows what was typed.
-    if secret || typing == keys::Typing::Keys || before.is_none() || wait_for(600, || el.text("AXValue").is_some_and(|v| Some(&v) != before.as_ref())) {
-        return Ok("posted_keys");
+    if let Some(old) = &before
+        && !had
+        && !secret
+        && typing == keys::Typing::Chunks
+        && !is_name_box(t, el)
+    {
+        let _ = el.set_caret(old.encode_utf16().count());
     }
-    Err(unconfirmed("the typed text"))
+    // Only a text field shows what was typed.
+    let shows = !secret && el.text("AXRole").as_deref().is_some_and(keys::is_text_field);
+    input::type_text(|| typing_pid(t, el), text, page_editor, typing).map_err(typing_error)?;
+    let Some(old) = before.filter(|_| shows) else { return Ok("posted_keys") };
+    // As long as the field changes, its app is still taking in the keys.
+    let (mut now, mut cut) = (old.clone(), None);
+    while wait_for(600, || match el.text("AXValue") {
+        Some(value) if value != now => {
+            now = value;
+            true
+        }
+        _ => false,
+    }) {
+        cut = keys::cut_off(&old, &now, text);
+        if cut.is_none() {
+            return Ok("posted_keys");
+        }
+        if out_of_time() {
+            break;
+        }
+    }
+    let Some(came) = cut else { return Err(unconfirmed("the typed text")) };
+    Err(RpcError::new(ErrorCode::Timeout, format!("only the beginning of the text is in the field: {came} characters, spaces not counted"))
+        .retryable(false)
+        .hint("the field may allow no more; read it before typing the rest"))
 }
 
 fn toggle_value(value: &Cf) -> Option<i64> {
@@ -1762,7 +1792,7 @@ fn choose(t: &Target, el: &Ax, name: &str, option: &str) -> Done<String> {
         // A page adds keys to what was spelled a moment ago, so a second try starts a new word.
         for pause in [0, 1_100] {
             std::thread::sleep(Duration::from_millis(pause));
-            input::spell(|| typing_pid(t, el), option).map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
+            input::spell(|| typing_pid(t, el), option).map_err(typing_error)?;
             if wait_for(350, shows) {
                 return Ok(format!("chose {option:?} in {name}"));
             }
@@ -1874,7 +1904,19 @@ fn keys_to(t: &Target, el: &Ax) -> Done<()> {
 
 // A Tab, Return or a change in the app can move focus between chunks of one request.
 fn typing_pid(t: &Target, el: &Ax) -> Result<i32, String> {
+    // Nobody waits for the answer any more, and others wait for the engine.
+    if out_of_time() {
+        return Err("the request ran out of time; some of the text may already have arrived".into());
+    }
     keyboard_pid(t, Some(el)).map_err(|_| "keyboard focus changed; some of the text may already have arrived".into())
+}
+
+fn typing_error(e: String) -> RpcError {
+    RpcError::new(if out_of_time() { ErrorCode::Timeout } else { ErrorCode::Internal }, e).retryable(false)
+}
+
+fn out_of_time() -> bool {
+    FRONT.with_borrow(|f| f.as_ref().is_some_and(|f| Instant::now() >= f.deadline))
 }
 
 /// The process that gets keys: file pickers and some web views run in one of their own.
