@@ -887,7 +887,7 @@ impl Engine {
                     let at = self.point(t, x, y, expect_frame)?;
                     return match self.press_at(t, at) {
                         Err(e) if e.code == ErrorCode::Unsupported && req.foreground_fallback => {
-                            click(t, at, MouseButton::Left, 1)
+                            click(t, t.spot(at)?, MouseButton::Left, 1)
                         }
                         done => done,
                     };
@@ -895,7 +895,7 @@ impl Engine {
                 let (el, node) = self.locate(t.hwnd, &req.target)?;
                 match press(t, &el, &node.role, &format!("{:?}", node.name)) {
                     Err(e) if e.code == ErrorCode::Unsupported => {
-                        click(t, live_center(&el)?, MouseButton::Left, 1)
+                        click_on(t, &el, None, MouseButton::Left, 1)
                     }
                     done => done,
                 }
@@ -905,16 +905,15 @@ impl Engine {
                 select(&el).map_err(|e| act_error(e, &node))?;
                 Ok(("ax_select", format!("selected {:?}", node.name)))
             }
-            ActionKind::Click { button, count } => {
-                let at = match req.target {
-                    ElementTarget::Point { x, y, expect_frame } => self.point(t, x, y, expect_frame)?,
-                    _ => {
-                        let (el, _) = self.locate(t.hwnd, &req.target)?;
-                        live_center(&el)?
-                    }
-                };
-                click(t, at, *button, *count)
-            }
+            ActionKind::Click { button, count } => match req.target {
+                ElementTarget::Point { x, y, expect_frame } => {
+                    click(t, t.spot(self.point(t, x, y, expect_frame)?)?, *button, *count)
+                }
+                _ => {
+                    let (el, _) = self.locate(t.hwnd, &req.target)?;
+                    click_on(t, &el, None, *button, *count)
+                }
+            },
             ActionKind::Expand | ActionKind::Collapse => {
                 let open = matches!(req.kind, ActionKind::Expand);
                 let (el, node) = self.locate(t.hwnd, &req.target)?;
@@ -1011,15 +1010,15 @@ impl Engine {
                 Ok(("posted_keys", format!("sent {combo} to {}{}", t.name, watch.report(Duration::from_millis(60)))))
             }
             ActionKind::Scroll { delta_x, delta_y } => {
-                let at = match req.target {
-                    ElementTarget::Focused => t.rect.center(),
-                    ElementTarget::Point { x, y, expect_frame } => self.point(t, x, y, expect_frame)?,
+                let spot = match req.target {
+                    ElementTarget::Focused => t.spot(t.rect.center())?,
+                    ElementTarget::Point { x, y, expect_frame } => t.spot(self.point(t, x, y, expect_frame)?)?,
                     _ => {
                         let (el, _) = self.locate(t.hwnd, &req.target)?;
-                        live_center(&el)?
+                        aim(t, &el, None)?.0
                     }
                 };
-                input::scroll(t.spot(at)?, *delta_x, *delta_y).map_err(|e| RpcError::new(ErrorCode::Unsupported, e))?;
+                input::scroll(spot, *delta_x, *delta_y).map_err(|e| RpcError::new(ErrorCode::Unsupported, e))?;
                 Ok(("posted_scroll", format!("scrolled ({delta_x}, {delta_y})")))
             }
             ActionKind::WindowState { state } => window_state(t, *state),
@@ -1035,8 +1034,8 @@ impl Engine {
                 Ok(("window_place", format!("window now at ({}, {}) {}x{}", r.x, r.y, r.width, r.height)))
             }
             ActionKind::Locate => {
-                let (_, node) = self.locate(t.hwnd, &req.target)?;
-                let at = node.rect.center();
+                let (el, node) = self.locate(t.hwnd, &req.target)?;
+                let at = live_rect(&el)?.center();
                 Ok(("locate", format!("{:?} at {},{}", node.name, at.x, at.y)))
             }
             ActionKind::Move => fail(ErrorCode::Unsupported, "the pointer belongs to the person; it is never moved"),
@@ -1405,13 +1404,96 @@ fn press(t: &Target, el: &Ax, role: &str, what: &str) -> Done<(&'static str, Str
     }
 }
 
-fn live_center(el: &Ax) -> Done<Point> {
-    el.rect().filter(|r| !r.is_empty()).map(|r| r.center())
+fn live_rect(el: &Ax) -> Done<Rect> {
+    el.rect().filter(|r| !r.is_empty())
         .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "the control has no current position"))
 }
 
-fn click(t: &Target, at: Point, button: MouseButton, count: u8) -> Done<(&'static str, String)> {
-    let spot = t.spot(at)?;
+/// Where a click or scroll on a control goes, and the elements around the control: `at`, or else the middle of the part
+/// that can be seen, in the window that holds it. A sheet or popover is a window of its own.
+fn aim(t: &Target, el: &Ax, at: Option<Point>) -> Done<(input::Spot, Vec<Ax>)> {
+    let rect = live_rect(el)?;
+    let own = t.window().and_then(|main| el.window_id().filter(|id| *id != main)).and_then(screen::window)
+        .filter(|w| w.pid == t.pid && overlaps(w.rect, rect));
+    let mut seen = intersect(own.as_ref().map_or(t.rect, |w| w.rect), rect);
+    let mut around: Vec<Ax> = Vec::new();
+    let mut next = el.element("AXParent");
+    while let Some(holder) = next.filter(|_| !seen.is_empty() && around.len() < 64) {
+        let role = holder.text("AXRole").unwrap_or_default();
+        if matches!(role.as_str(), "AXScrollArea" | "AXWebArea")
+            && let Some(view) = holder.rect().filter(|r| !r.is_empty())
+        {
+            seen = intersect(seen, view);
+        }
+        // A popover hangs on a control, but nothing around that control hides a part of it.
+        let top = matches!(role.as_str(), "AXWindow" | "AXSheet" | "AXDrawer" | "AXPopover");
+        next = holder.element("AXParent").filter(|_| !top);
+        around.push(holder);
+    }
+    let at = at.unwrap_or_else(|| seen.center());
+    if !seen.contains(at) {
+        return Err(RpcError::new(ErrorCode::OutOfBounds, "the control is scrolled out of sight; nothing was sent")
+            .hint("use scroll_into_view on it, or scroll the list around it, then try again"));
+    }
+    let spot = match own {
+        Some(w) => input::Spot {
+            pid: w.pid,
+            window: w.id,
+            screen: CGPoint { x: f64::from(at.x), y: f64::from(at.y) },
+            inside: CGPoint { x: f64::from(at.x - w.rect.x), y: f64::from(at.y - w.rect.y) },
+        },
+        None => t.spot(at)?,
+    };
+    Ok((spot, around))
+}
+
+/// The other control that a click at this spot would reach, such as a button in a toolbar that lies over a list. What
+/// does nothing by itself is not meant: pages lay labels and layers over their own controls.
+fn cover(t: &Target, el: &Ax, around: &[Ax], spot: input::Spot) -> Option<String> {
+    let mut hit = t.app.at(spot.screen.x, spot.screen.y)?;
+    // The click names its window, so the app's other windows are not in its way.
+    if hit.window_id() != Some(spot.window) {
+        return None;
+    }
+    let mut found = None;
+    for _ in 0..64 {
+        if hit == *el {
+            return None;
+        }
+        // Without an element around both, nothing is known about how they lie.
+        if around.contains(&hit) {
+            return found;
+        }
+        if found.is_none() {
+            let fields = hit.fields().ok()?;
+            let role = common_role(&fields.role, &fields.subrole);
+            let acts = matches!(press_of(&role), Press::Press | Press::Select) || matches!(role.as_str(), "Edit" | "ComboBox" | "ToolBar");
+            // Two controls at one place are one to the person.
+            if acts && fields.rect != el.rect() {
+                found = Some(format!("{role} {:?}", label(&role, &fields)));
+            }
+        }
+        hit = hit.element("AXParent")?;
+    }
+    None
+}
+
+fn click_on(t: &Target, el: &Ax, at: Option<Point>, button: MouseButton, count: u8) -> Done<(&'static str, String)> {
+    let (spot, around) = aim(t, el, at)?;
+    let mut over = None;
+    // A browser answers at once from what it knew before, and correctly a moment later.
+    if !wait_for(150, || {
+        over = cover(t, el, &around, spot);
+        over.is_none()
+    }) {
+        return Err(RpcError::new(ErrorCode::StaleCapture, format!("{} lies over the control; nothing was clicked", over.unwrap_or_default()))
+            .hint("scroll the control to a free place, or act on what lies over it"));
+    }
+    click(t, spot, button, count)
+}
+
+fn click(t: &Target, spot: input::Spot, button: MouseButton, count: u8) -> Done<(&'static str, String)> {
+    let at = spot.screen;
     let watch = Watch::new(t.pid);
     input::click(spot, button, count).map_err(|e| RpcError::new(ErrorCode::Unsupported, e))?;
     Ok((
@@ -1591,8 +1673,10 @@ fn set_range(t: &Target, el: &Ax, node: &UiNode, want: f64) -> Done<(&'static st
         let knob = f64::from(rect.height).min(f64::from(rect.width) / 4.0);
         let along = (want - low) / (high - low) * (f64::from(rect.width) - knob) + knob / 2.0;
         let at = Point { x: rect.x + along.round() as i32, y: rect.center().y };
-        click(t, at, MouseButton::Left, 1)?;
-        wait_for(300, || close(fine));
+        // A slider that cannot be clicked, because it is out of sight or covered, may still take steps.
+        if click_on(t, el, Some(at), MouseButton::Left, 1).is_ok() {
+            wait_for(300, || close(fine));
+        }
     }
     for _ in 0..40 {
         let Some(before) = now().filter(|_| !close(fine)) else { break };
