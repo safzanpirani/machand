@@ -225,6 +225,8 @@ struct Front {
     given: u8,
     asks_focus: bool,
     since: Instant,
+    /// The finds whose window was not read whole, by window and epoch.
+    partial: Vec<(u64, u32)>,
 }
 
 /// The app a request was last asked to bring to the front, and when.
@@ -240,7 +242,12 @@ thread_local! {
 /// Start a request: the app in front now is the person's.
 pub fn front_begin(deadline: Instant) {
     let person = screen::front_pid();
-    FRONT.set(Some(Front { deadline, person, used: Vec::new(), given: 0, asks_focus: false, since: Instant::now() }));
+    FRONT.set(Some(Front { deadline, person, used: Vec::new(), given: 0, asks_focus: false, since: Instant::now(), partial: Vec::new() }));
+}
+
+/// The finds since the last call whose window was not read whole. The shared format has no place for that in their answer.
+pub fn partial_finds() -> Vec<(u64, u32)> {
+    FRONT.with_borrow_mut(|f| f.as_mut().map(|f| std::mem::take(&mut f.partial))).unwrap_or_default()
 }
 
 /// Start a step. A step that asks for focus may bring its app forward.
@@ -655,7 +662,8 @@ impl Engine {
         let role = req.role.as_deref().map(norm_role);
         let name = req.name.as_deref().map(str::to_lowercase);
         // A long table can fill the first reading before it comes to the rows that show now.
-        for include_offscreen in [true, false] {
+        let mut include_offscreen = true;
+        loop {
             self.observe(&ObserveRequest { include_offscreen, ..whole(req.hwnd) })?;
             let snap = self.ledger.latest(req.hwnd).expect("just published");
             let matches: Vec<UiNode> = snap
@@ -672,12 +680,17 @@ impl Engine {
                 .take(req.limit.clamp(1, 200))
                 .cloned()
                 .collect();
-            if !matches.is_empty() || include_offscreen && !snap.truncated {
-                return Ok(ResponsePayload::Find { hwnd: req.hwnd, epoch: snap.epoch, matches });
+            // The second reading leaves out what does not show.
+            let partial = snap.truncated || !include_offscreen;
+            if matches.is_empty() && partial && include_offscreen {
+                include_offscreen = false;
+                continue;
             }
+            if partial {
+                FRONT.with_borrow_mut(|f| f.iter_mut().for_each(|f| f.partial.push((req.hwnd, snap.epoch))));
+            }
+            return Ok(ResponsePayload::Find { hwnd: req.hwnd, epoch: snap.epoch, matches });
         }
-        Err(RpcError::new(ErrorCode::Unsupported, "the listing was incomplete; cannot confirm that the control is absent")
-            .hint("scroll to where it should be, then observe the window"))
     }
 
     // ── finding the control an act names ────────────────────────────────────────────────────

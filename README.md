@@ -66,6 +66,7 @@ A name that does not exist gets an error with the names that do: `"code":"not_fo
 - Open and save panels belong to another process. Their fields and buttons work, but keys such as Escape do not reach them.
 - Menu bar items that macOS hides behind its overflow button are not readable.
 - Rows that are scrolled out of sight are left out of a reading. Ask with `"include_offscreen":true` for all of them.
+- `observe` stops after `max_nodes` controls (600, or up to 5000 if you ask for them) and `find` after 5000. Then the answer has `"truncated":true`, and what it does not name may still be in the window.
 - Games and canvases without accessibility have no controls to read. There an agent can only take a picture and click a point.
 
 ## Install

@@ -71,6 +71,19 @@ pub fn unmet(step: &BatchStep, result: &ResponsePayload) -> Option<RpcError> {
     }
 }
 
+/// Says `truncated` in the answer of a find whose window was not read whole, as `observe` does: what is not among its
+/// matches may still be there.
+pub fn mark_partial(result: &mut Value, partial: &[(u64, u32)]) {
+    if result["kind"] == "find" && partial.iter().any(|(hwnd, epoch)| result["hwnd"] == *hwnd && result["epoch"] == *epoch) {
+        result["truncated"] = true.into();
+    }
+    for step in result.get_mut("steps").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(result) = step.get_mut("result") {
+            mark_partial(result, partial);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +96,20 @@ mod tests {
             let replies = collect(std::iter::once(first).chain(std::iter::once_with(|| panic!("sent the next action"))));
             assert_eq!(replies[0]["result"], result);
         }
+    }
+
+    #[test]
+    fn a_find_that_did_not_see_the_whole_window_says_so_and_goes_on() {
+        let find = |epoch: u32| json!({"kind":"find", "hwnd":7, "epoch":epoch, "matches":[]});
+        let mut alone = find(2);
+        mark_partial(&mut alone, &[(7, 2)]);
+        assert_eq!(alone["truncated"], true);
+        let mut batch = json!({"kind":"batch", "failed_step":null, "steps":[{"error":{}}, {"result":find(1)}, {"result":find(2)}]});
+        mark_partial(&mut batch, &[(7, 2)]);
+        assert_eq!(batch["steps"][1]["result"], find(1));
+        assert_eq!(batch["steps"][2]["result"]["truncated"], true);
+        let replies = collect([json!({"ok":true, "result":alone}), json!({"ok":true})].into_iter());
+        assert_eq!(replies.len(), 2);
     }
 
     #[test]

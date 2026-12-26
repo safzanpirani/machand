@@ -3,7 +3,7 @@
 use crate::mac::ax::{Ax, Watcher};
 use crate::ending::{End, end_of};
 use crate::{front, hands};
-use crate::mac::engine::{Engine, awake, front_begin, front_look, front_step, launch, leave_opened, settle, wait_change};
+use crate::mac::engine::{Engine, awake, front_begin, front_look, front_step, launch, leave_opened, partial_finds, settle, wait_change};
 use crate::mac::{input, screen};
 use crate::socket_path;
 use crate::turns::{Held, Turns};
@@ -205,7 +205,12 @@ fn one(request: Value, start: Instant, deadline: Instant) -> (Value, Vec<u8>) {
         },
     };
     reply.other_matches = others;
-    (serde_json::to_value(&reply).unwrap_or_else(|e| json!({"id": id, "ok": false, "error": {"code": "internal", "message": e.to_string()}})), body)
+    let mut value = serde_json::to_value(&reply).unwrap_or_else(|e| json!({"id": id, "ok": false, "error": {"code": "internal", "message": e.to_string()}}));
+    let partial = partial_finds();
+    if let Some(result) = value.get_mut("result").filter(|_| !partial.is_empty()) {
+        crate::multi::mark_partial(result, &partial);
+    }
+    (value, body)
 }
 
 fn own_request(op: &Value, deadline: Instant) -> Option<Done<Value>> {
