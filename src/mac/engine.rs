@@ -2074,7 +2074,9 @@ fn maximize(t: &Target) -> Done<(&'static str, String)> {
     let full = |r: Rect| area.width - r.width < 40 && area.height - r.height < 40;
     wait_for(500, || t.root.rect().is_some_and(full));
     let now = t.root.rect().unwrap_or(t.rect);
-    if !full(now) && (now.width, now.height) == (t.rect.width, t.rect.height) {
+    // One that can grow only one way, like System Settings, may fill the screen that way already.
+    let filled = area.width - now.width < 40 || area.height - now.height < 40;
+    if !filled && (now.width, now.height) == (t.rect.width, t.rect.height) {
         return Err(cannot("it kept its size".into()));
     }
     Ok(("window_state", format!("window now at ({}, {}) {}x{}", now.x, now.y, now.width, now.height)))
