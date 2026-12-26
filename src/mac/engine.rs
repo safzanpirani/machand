@@ -940,7 +940,7 @@ impl Engine {
                 }
             }
             ActionKind::Select => {
-                let (el, node) = self.locate(t, &req.target)?;
+                let (el, node) = outer(t, self.locate(t, &req.target)?, &["AXRow"])?;
                 select(&el).map_err(|e| act_error(e, &node))?;
                 Ok(("ax_select", format!("selected {:?}", node.name)))
             }
