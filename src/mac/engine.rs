@@ -319,7 +319,7 @@ fn in_time() -> Done<()> {
 
 /// Everything a name can refer to, including controls scrolled out of view.
 fn whole(hwnd: u64) -> ObserveRequest {
-    ObserveRequest { max_nodes: 5_000, include_offscreen: true, ..ObserveRequest::for_hwnd(hwnd) }
+    ObserveRequest { max_nodes: 5_000, max_depth: 64, include_offscreen: true, ..ObserveRequest::for_hwnd(hwnd) }
 }
 
 impl Engine {
@@ -640,25 +640,32 @@ impl Engine {
     }
 
     pub fn find(&mut self, req: &FindRequest) -> Done<ResponsePayload> {
-        self.observe(&whole(req.hwnd))?;
-        let snap = self.ledger.latest(req.hwnd).expect("just published");
         let role = req.role.as_deref().map(norm_role);
         let name = req.name.as_deref().map(str::to_lowercase);
-        let matches = snap
-            .nodes
-            .iter()
-            .filter(|n| {
-                role.as_ref().is_none_or(|r| norm_role(&n.role) == *r)
-                    && req.automation_id.as_ref().is_none_or(|a| n.automation_id.as_ref() == Some(a))
-                    && name.as_ref().is_none_or(|want| {
-                        let have = n.name.to_lowercase();
-                        if req.exact { have == *want } else { have.contains(want) }
-                    })
-            })
-            .take(req.limit.clamp(1, 200))
-            .cloned()
-            .collect();
-        Ok(ResponsePayload::Find { hwnd: req.hwnd, epoch: snap.epoch, matches })
+        // A long table can fill the first reading before it comes to the rows that show now.
+        for include_offscreen in [true, false] {
+            self.observe(&ObserveRequest { include_offscreen, ..whole(req.hwnd) })?;
+            let snap = self.ledger.latest(req.hwnd).expect("just published");
+            let matches: Vec<UiNode> = snap
+                .nodes
+                .iter()
+                .filter(|n| {
+                    role.as_ref().is_none_or(|r| norm_role(&n.role) == *r)
+                        && req.automation_id.as_ref().is_none_or(|a| n.automation_id.as_ref() == Some(a))
+                        && name.as_ref().is_none_or(|want| {
+                            let have = n.name.to_lowercase();
+                            if req.exact { have == *want } else { have.contains(want) }
+                        })
+                })
+                .take(req.limit.clamp(1, 200))
+                .cloned()
+                .collect();
+            if !matches.is_empty() || include_offscreen && !snap.truncated {
+                return Ok(ResponsePayload::Find { hwnd: req.hwnd, epoch: snap.epoch, matches });
+            }
+        }
+        Err(RpcError::new(ErrorCode::Unsupported, "the listing was incomplete; cannot confirm that the control is absent")
+            .hint("scroll to where it should be, then observe the window"))
     }
 
     // ── finding the control an act names ────────────────────────────────────────────────────
@@ -736,7 +743,14 @@ impl Engine {
                     return Ok(found);
                 }
                 self.observe(&whole(hwnd))?;
-                self.locate_listed(hwnd, target)
+                match self.locate_listed(hwnd, target) {
+                    // A long table can fill that reading before it comes to the rows that show now.
+                    Err(e) if e.code == ErrorCode::NotFound && self.ledger.latest(hwnd).is_some_and(|s| s.truncated) => {
+                        self.observe(&ObserveRequest { include_offscreen: false, ..whole(hwnd) })?;
+                        self.locate_listed(hwnd, target).map_err(|shown| if shown.code == ErrorCode::NotFound { e } else { shown })
+                    }
+                    done => done,
+                }
             }
             _ => fail(ErrorCode::InvalidRequest, "this action needs a control: an element token or a label"),
         }
@@ -808,8 +822,13 @@ impl Engine {
             [node] => Ok((snap.epoch, node.clone())),
             [] => {
                 let wanted = name.as_deref().or(automation_id.as_deref()).unwrap_or("");
-                Err(RpcError::new(ErrorCode::NotFound, "no control in the window has that name or role")
-                    .hint("use a name from candidates, or observe the window")
+                let (message, hint) = if snap.truncated {
+                    ("the listing was incomplete, and no control in it has that name or role", "use a name from candidates, or scroll to where it should be and observe the window")
+                } else {
+                    ("no control in the window has that name or role", "use a name from candidates, or observe the window")
+                };
+                Err(RpcError::new(ErrorCode::NotFound, message)
+                    .hint(hint)
                     .candidates(name_candidates(snap.nodes.iter().map(|n| n.name.as_str()), wanted)))
             }
             _ => Err(RpcError::new(ErrorCode::AmbiguousTarget, format!("{} controls match", found.len()))
