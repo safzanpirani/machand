@@ -48,6 +48,7 @@ unsafe extern "C" {
     fn AXUIElementSetAttributeValue(el: CFTypeRef, name: CFTypeRef, value: CFTypeRef) -> AXError;
     fn AXUIElementIsAttributeSettable(el: CFTypeRef, name: CFTypeRef, out: *mut u8) -> AXError;
     fn AXUIElementCopyActionNames(el: CFTypeRef, out: *mut CFTypeRef) -> AXError;
+    fn AXUIElementCopyAttributeNames(el: CFTypeRef, out: *mut CFTypeRef) -> AXError;
     fn AXUIElementPerformAction(el: CFTypeRef, name: CFTypeRef) -> AXError;
     fn AXUIElementCopyElementAtPosition(app: CFTypeRef, x: f32, y: f32, out: *mut CFTypeRef) -> AXError;
     fn AXUIElementGetPid(el: CFTypeRef, out: *mut i32) -> AXError;
@@ -294,8 +295,17 @@ impl Ax {
     }
 
     pub fn actions(&self) -> Vec<String> {
+        self.names(AXUIElementCopyActionNames)
+    }
+
+    /// Whether the element names this attribute. Some apps answer for one they do not have, and accept a new value for it.
+    pub fn has(&self, name: &str) -> bool {
+        self.names(AXUIElementCopyAttributeNames).iter().any(|n| n == name)
+    }
+
+    fn names(&self, ask: unsafe extern "C" fn(CFTypeRef, *mut CFTypeRef) -> AXError) -> Vec<String> {
         let mut out = std::ptr::null();
-        if unsafe { AXUIElementCopyActionNames(self.0.raw(), &mut out) } != 0 {
+        if unsafe { ask(self.0.raw(), &mut out) } != 0 {
             return Vec::new();
         }
         unsafe { Cf::owned(out) }

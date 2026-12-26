@@ -919,20 +919,24 @@ impl Engine {
             },
             ActionKind::Expand | ActionKind::Collapse => {
                 let open = matches!(req.kind, ActionKind::Expand);
-                let (el, node) = self.locate(t.hwnd, &req.target)?;
-                let name = if el.settable("AXDisclosing") { "AXDisclosing" } else { "AXExpanded" };
+                let (el, node) = outer(self.locate(t.hwnd, &req.target)?, &[("AXRow", "TreeItem"), ("AXComboBox", "ComboBox")]);
+                let flags = ["AXDisclosing", "AXExpanded"];
+                // Only what the element names is a state, and only what it lets one set can be set: Chrome answers for
+                // every control, and both Chrome and AppKit accept a value that they then drop.
+                let settable = flags.into_iter().find(|f| el.settable(f));
+                let told = settable.or_else(|| flags.into_iter().find(|f| el.has(f)));
                 let triangle = el.text("AXRole").as_deref() == Some("AXDisclosureTriangle");
                 // A triangle says it like a box does. In a web page it may have only the flag.
                 let state = || {
                     let boxed = if triangle { box_state(&el).map(|v| v != 0) } else { None };
-                    boxed.or_else(|| el.flag(name)).or_else(|| el.flag("AXDisclosing"))
+                    boxed.or_else(|| el.flag(told?))
                 };
                 let before = state();
                 if before == Some(open) {
                     return Ok(("ax_expand", format!("{:?} was already so", node.name)));
                 }
                 let lists = opens_menu(&node.role) || node.role == "ComboBox";
-                let done = match el.set(name, &Cf::bool(open)) {
+                let done = match settable.map_or(Err(AxFailure::Unsupported), |name| el.set(name, &Cf::bool(open))) {
                     Ok(()) => ("ax_expand", format!("{} {:?}", if open { "opened" } else { "closed" }, node.name)),
                     // A press turns it around, so it is only right when the state is the other one, or a list is to open.
                     Err(AxFailure::Unsupported) if before.is_some() || open && lists => {
@@ -963,7 +967,7 @@ impl Engine {
                 set_range(t, &el, &node, *value)
             }
             ActionKind::SetValue { value, submit } => {
-                let (el, node) = self.locate(t.hwnd, &req.target)?;
+                let (el, node) = outer(self.locate(t.hwnd, &req.target)?, &[("AXComboBox", "ComboBox")]);
                 let done = set_value(t, &el, &node, value)?;
                 if *submit {
                     submit_field(t, &el)?;
@@ -993,7 +997,7 @@ impl Engine {
                     keyboard_pid(t, Some(&el))?;
                     (el, "the focused field".to_string())
                 } else {
-                    let (el, node) = self.locate(t.hwnd, &req.target)?;
+                    let (el, node) = outer(self.locate(t.hwnd, &req.target)?, &[("AXComboBox", "ComboBox")]);
                     (el, format!("{:?}", node.name))
                 };
                 let tier = type_into(t, &el, text)?;
@@ -1425,6 +1429,21 @@ fn select(el: &Ax) -> Result<(), AxFailure> {
 
 /// The end of a receipt when a box took the press and shows the same state as before.
 const SAME: &str = "; its state did not change";
+
+/// A row and the picture in it, or a box and its arrow, often share one name, and that name picks the inner one. This
+/// goes from there to the holder, for acts that only the holder takes. `roles` are the holders, as macOS and as listings name them.
+fn outer((el, node): (Ax, UiNode), roles: &[(&str, &str)]) -> (Ax, UiNode) {
+    let folds = |e: &Ax| e.has("AXDisclosing") || e.has("AXExpanded");
+    if node.role == "Button" && !folds(&el) {
+        for holder in std::iter::successors(el.element("AXParent"), |e| e.element("AXParent")).take(3) {
+            let role = holder.text("AXRole").unwrap_or_default();
+            if let Some((_, role)) = roles.iter().find(|(r, _)| *r == role).filter(|_| folds(&holder)) {
+                return (holder, UiNode { role: (*role).into(), ..node });
+            }
+        }
+    }
+    (el, node)
+}
 
 /// The state of a box or a disclosure triangle. In a page that is still being built it has none.
 fn box_state(el: &Ax) -> Option<i64> {
