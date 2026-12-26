@@ -86,6 +86,8 @@ fn gesture(kind: &ActionKind) -> Option<&'static str> {
         ActionKind::Invoke | ActionKind::Click { .. } | ActionKind::Select | ActionKind::Expand | ActionKind::Collapse | ActionKind::SetRangeValue { .. } => "press",
         ActionKind::Toggle => "toggle",
         ActionKind::SetValue { .. } | ActionKind::TypeText { .. } | ActionKind::PasteText { .. } => "type",
+        // There is no gesture for sideways.
+        ActionKind::Scroll { delta_y: 0, .. } => return None,
         ActionKind::Scroll { delta_y, .. } => if *delta_y > 0 { "scroll_up" } else { "scroll_down" },
         _ => return None,
     })
@@ -288,6 +290,7 @@ mod tests {
         let hands = begin(&at, &json!({"method": "act"}), TIME, |_| Some(7));
         show(&ActionKind::Invoke, || None);
         show(&ActionKind::Hotkey { keys: vec!["enter".into()] }, || panic!("has no place"));
+        show(&ActionKind::Scroll { delta_x: 5, delta_y: 0 }, || panic!("is no scroll up or down"));
         assert!(start.elapsed() < LEAST);
         drop(hands);
         assert_eq!(heard.recv().unwrap(), json!({"agent": 7}));

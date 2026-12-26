@@ -134,7 +134,7 @@ A program can show what an agent does, for example with a hand that presses a bu
 
 `act` is `press`, `toggle`, `type`, `scroll_up` or `scroll_down`. `x` and `y` give the point on the screen or the last known center of the control. The daemon waits up to `ms` milliseconds for one byte of any value. It allows at most half a second per act, four seconds per request and a third of the request's time limit. It stops asking after an error or a late answer. The wait counts toward the request deadline. Other requests can run in the meantime, so the window or its controls may change.
 
-The daemon sends neither typed text nor its length. It skips menu commands, keys, controls it has not listed, fields it treats as passwords and acts during secure input. The socket and its directory must belong to your user. Neither may be a symbolic link, and other users must not have write access to the directory. Without the socket the daemon checks the path once per request.
+The daemon sends neither typed text nor its length. It skips menu commands, keys, scrolls that go only sideways, controls it has not listed, fields it treats as passwords and acts during secure input. The socket and its directory must belong to your user. Neither may be a symbolic link, and other users must not have write access to the directory. Without the socket the daemon checks the path once per request.
 
 ## Permissions and safety
 
