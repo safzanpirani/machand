@@ -118,6 +118,15 @@ pub fn typing(role: &str, has_text_range: bool) -> Typing {
     if is_text_field(role) && has_text_range { Typing::Chunks } else { Typing::Keys }
 }
 
+/// What a field holds after `text` has taken the place of `picked`, a start and a length in UTF-16 units. Without that, or
+/// when it does not fit the old text, `text` goes to the end.
+pub fn put_in(old: &str, text: &str, picked: Option<(usize, usize)>) -> String {
+    let units: Vec<u16> = old.encode_utf16().collect();
+    let parts = picked.and_then(|(start, length)| Some((units.get(..start)?, units.get(start.checked_add(length)?..)?)));
+    let Some((left, right)) = parts else { return format!("{old}{text}") };
+    format!("{}{text}{}", String::from_utf16_lossy(left), String::from_utf16_lossy(right))
+}
+
 /// How many characters a field took when it took only the beginning of `text`: a page may allow no more. White space
 /// does not count, because fields change it. None when all of it arrived, or when the field made something else of it.
 pub fn cut_off(old: &str, now: &str, text: &str) -> Option<usize> {
@@ -226,6 +235,17 @@ mod tests {
         assert_eq!(at("Find"), Some(4));
         assert_eq!(at("Save as"), Some(5));
         assert_eq!(at("Print"), None);
+    }
+
+    #[test]
+    fn text_replaces_what_is_selected_and_else_goes_to_the_end() {
+        assert_eq!(put_in("example.com/old", "new.org", Some((0, 15))), "new.org");
+        assert_eq!(put_in("one two three", "2", Some((4, 3))), "one 2 three");
+        assert_eq!(put_in("a🙂b", "c", Some((1, 2))), "acb");
+        assert_eq!(put_in("old", "new", None), "oldnew");
+        // A range that belongs to another text.
+        assert_eq!(put_in("old", "new", Some((2, 9))), "oldnew");
+        assert_eq!(put_in("old", "new", Some((usize::MAX, 1))), "oldnew");
     }
 
     #[test]

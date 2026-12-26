@@ -1000,7 +1000,7 @@ impl Engine {
                     let (el, node) = outer(self.locate(t.hwnd, &req.target)?, &[("AXComboBox", "ComboBox")]);
                     (el, format!("{:?}", node.name))
                 };
-                let tier = type_into(t, &el, text)?;
+                let tier = type_into(t, &el, text, no_element)?;
                 let submit = matches!(req.kind, ActionKind::PasteText { submit: true, .. });
                 if submit {
                     submit_field(t, &el)?;
@@ -1658,7 +1658,8 @@ fn typing_for(el: &Ax) -> keys::Typing {
     keys::typing(&role, el.attr("AXSelectedTextRange").is_ok())
 }
 
-fn type_into(t: &Target, el: &Ax, text: &str) -> Done<&'static str> {
+/// `over`: the text takes the place of what is selected in the field, as typing does. Else it goes to the end.
+fn type_into(t: &Target, el: &Ax, text: &str, over: bool) -> Done<&'static str> {
     let secret = el.text("AXSubrole").as_deref() == Some("AXSecureTextField");
     let before = el.text("AXValue");
     // Editors in web pages accept a new value without telling the page: they need keys.
@@ -1670,11 +1671,12 @@ fn type_into(t: &Target, el: &Ax, text: &str) -> Done<&'static str> {
         && !is_name_box(t, el)
         && el.flag("AXEnabled") != Some(false)
     {
-        let want = format!("{old}{text}");
+        let picked = el.selection().filter(|(_, length)| over && *length > 0);
+        let want = keys::put_in(old, text, picked);
         // A text view takes an insertion, which keeps its styling and undo history.
         if el.text("AXRole").as_deref() == Some("AXTextArea") && el.settable("AXSelectedText") {
             let end = old.encode_utf16().count();
-            if el.set_caret(end).is_ok() {
+            if picked.is_some() || el.set_caret(end).is_ok() {
                 match el.set("AXSelectedText", &Cf::string(text)) {
                     Ok(()) if wait_for(400, || el.text("AXValue").as_deref() == Some(&want)) => return Ok("ax_insert"),
                     Err(AxFailure::Unsupported) => {}

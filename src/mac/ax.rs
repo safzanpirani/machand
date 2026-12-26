@@ -282,6 +282,17 @@ impl Ax {
         self.set_struct("AXSelectedTextRange", VALUE_RANGE, (&raw const range).cast())
     }
 
+    /// Where the selected text starts and how long it is, in UTF-16 units.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let value = self.attr("AXSelectedTextRange").ok().filter(|v| v.type_id() == unsafe { AXValueGetTypeID() })?;
+        let mut range = CFRange { location: 0, length: 0 };
+        // SAFETY: AXValueGetValue writes the struct only when the value is of this kind.
+        if !unsafe { AXValueGetValue(value.raw(), VALUE_RANGE, (&raw mut range).cast()) } {
+            return None;
+        }
+        Some((range.location.try_into().ok()?, range.length.try_into().ok()?))
+    }
+
     fn set_struct(&self, name: &str, kind: u32, value: *const c_void) -> Result<(), AxFailure> {
         // SAFETY: `value` points at the struct `kind` names, alive for this call.
         let value = unsafe { Cf::owned(AXValueCreate(kind, value)) }.ok_or(AxFailure::Other(0))?;
