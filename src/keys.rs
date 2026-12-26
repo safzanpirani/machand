@@ -108,6 +108,17 @@ pub fn typing(role: &str, has_text_range: bool) -> Typing {
     if text_field && has_text_range { Typing::Chunks } else { Typing::Keys }
 }
 
+/// Which of a menu's titles is meant. The dots may be left out, unless they are all that tells two commands apart:
+/// "Empty Trash" and "Empty Trash…".
+pub fn titled(titles: &[String], want: &str) -> Option<usize> {
+    let plain = |s: &str| s.trim().to_lowercase().replace("...", "…");
+    let bare = |s: &str| plain(s).trim_end_matches(['…', '.']).to_string();
+    let (as_plain, as_bare) = (plain(want), bare(want));
+    titles.iter().position(|t| t == want)
+        .or_else(|| titles.iter().position(|t| plain(t) == as_plain))
+        .or_else(|| titles.iter().position(|t| bare(t) == as_bare))
+}
+
 /// One key event: a character with the key that types it, or Return or Tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stroke {
@@ -164,6 +175,19 @@ mod tests {
         assert!(parse(&["cmd"]).is_err());
         assert!(parse(&["a", "b"]).is_err());
         assert!(parse(&["hyper"]).is_err());
+    }
+
+    #[test]
+    fn a_menu_title_is_taken_as_named_before_its_dots_are_ignored() {
+        let menu = ["", "Empty Trash…", "Empty Trash", "Find…", "find", "Save As…"].map(String::from);
+        let at = |want| titled(&menu, want);
+        assert_eq!(at("Empty Trash"), Some(2));
+        assert_eq!(at("empty trash"), Some(2));
+        assert_eq!(at("Empty Trash…"), Some(1));
+        assert_eq!(at("empty trash..."), Some(1));
+        assert_eq!(at("Find"), Some(4));
+        assert_eq!(at("Save as"), Some(5));
+        assert_eq!(at("Print"), None);
     }
 
     #[test]

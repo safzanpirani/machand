@@ -1210,14 +1210,20 @@ fn menu_item(t: &Target, path: &[String]) -> Done<Ax> {
         if depth > 0 {
             items = items.iter().filter_map(|m| m.elements("AXChildren").ok()).flatten().collect();
         }
-        let title = |i: &Ax| i.text("AXTitle").unwrap_or_default();
-        let clean = |s: &str| s.trim().trim_end_matches(['…', '.']).to_lowercase();
-        let Some(next) = items.iter().find(|i| clean(&title(i)) == clean(want)) else {
-            let names: Vec<String> = items.iter().map(title).collect();
+        let titles: Vec<String> = items.iter().map(|i| i.text("AXTitle").unwrap_or_default()).collect();
+        let Some(next) = keys::titled(&titles, want) else {
             return Err(RpcError::new(ErrorCode::NotFound, format!("no menu item {want:?}"))
-                .candidates(name_candidates(names.iter().map(String::as_str), want)));
+                .candidates(name_candidates(titles.iter().map(String::as_str), want)));
         };
-        here = next.clone();
+        here = items.swap_remove(next);
+    }
+    // The press of a menu would open it, and an open menu takes the person's next key presses.
+    let menus = here.elements("AXChildren").unwrap_or_default();
+    if !menus.is_empty() {
+        let commands = menus.iter().filter_map(|m| m.elements("AXChildren").ok()).flatten().filter_map(|i| i.text("AXTitle"));
+        return Err(RpcError::new(ErrorCode::InvalidRequest, format!("{:?} is a menu, not a command; nothing was pressed", path.join(" > ")))
+            .hint("end the path with one of the commands in it")
+            .candidates(commands.filter(|c| !c.is_empty()).collect()));
     }
     Ok(here)
 }
