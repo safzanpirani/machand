@@ -1825,7 +1825,8 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
         if node.role != "Edit" && el.attr("AXValue").is_ok_and(|now| before != Some(now)) {
             return Ok(format!("set {name}; it changed, but does not show the value as it was given, so read it"));
         }
-        return Err(unconfirmed(&format!("the value of {name}")));
+        let error = unconfirmed(&format!("the value of {name}"));
+        return Err(if node.role == "DateField" { error.hint("type the numbers into its day, month and year, one by one") } else { error });
     }
     Ok(format!("set {name}"))
 }
@@ -1839,18 +1840,22 @@ fn set_range(t: &Target, el: &Ax, node: &UiNode, want: f64) -> Done<(&'static st
     let number = |name: &str| el.attr(name).ok().and_then(|v| v.as_f64());
     let now = || number("AXValue");
     let range = || (number("AXMinValue").unwrap_or(0.0), number("AXMaxValue").unwrap_or(100.0));
-    wait_for(PAGE_WAIT, || range().0 < range().1);
-    let (low, high) = range();
+    let stepper = node.role == "Spinner";
+    // A number box in a page may have no limits, and says 0 for both.
+    let free = || stepper && range() == (0.0, 0.0) && in_page(el) && el.actions().iter().any(|a| a == "AXIncrement");
+    wait_for(PAGE_WAIT, || range().0 < range().1 || free());
+    let (low, high) = if free() { (f64::NEG_INFINITY, f64::INFINITY) } else { range() };
     if want < low || want > high {
         return fail(ErrorCode::InvalidRequest, format!("{:?} goes from {low} to {high}", node.name));
     }
     let close = |slack: f64| now().is_some_and(|v| (v - want).abs() <= slack);
     // Years go from 1 to 275760, and near is not enough there. A stepper comes to the value or it does not.
-    let stepper = node.role == "Spinner";
     let fine = if stepper { 1e-6 } else { (high - low) / 1_000.0 };
     let done = |tier| Ok((tier, format!("set {:?} to {}", node.name, now().unwrap_or(want))));
     let start = now();
-    let set = el.set("AXValue", &Cf::number(want));
+    // A box in a page takes a number as empty text.
+    let value = if in_page(el) { Cf::string(&want.to_string()) } else { Cf::number(want) };
+    let set = el.set("AXValue", &value);
     match set {
         // A stepper may take steps and no value.
         Err(e) if e != AxFailure::Unsupported || !takes_number(&node.role) => return Err(act_error(e, node)),
