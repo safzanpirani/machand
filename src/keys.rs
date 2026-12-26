@@ -118,6 +118,16 @@ pub fn typing(role: &str, has_text_range: bool) -> Typing {
     if is_text_field(role) && has_text_range { Typing::Chunks } else { Typing::Keys }
 }
 
+/// Where the text after a Tab may go. An editor, a terminal or a grid can keep the keyboard, but the rest of a form must
+/// not go into the same single-line field, into a new sheet, or onto a button.
+pub fn tab_target(role: &str, same_field: bool, from: Option<u32>, to: Option<u32>) -> bool {
+    let field = is_text_field(role) || matches!(role, "AXPopUpButton" | "AXIncrementor" | "AXDateField" | "AXDateTimeArea");
+    if same_field {
+        return role == "AXTextArea" || !field;
+    }
+    field && from.is_some() && from == to
+}
+
 /// What a field holds after `text` has taken the place of `picked`, a start and a length in UTF-16 units. Without that, or
 /// when it does not fit the old text, `text` goes to the end.
 pub fn put_in(old: &str, text: &str, picked: Option<(usize, usize)>) -> String {
@@ -247,6 +257,18 @@ mod tests {
         assert_eq!(at("Find"), Some(4));
         assert_eq!(at("Save as"), Some(5));
         assert_eq!(at("Print"), None);
+    }
+
+    #[test]
+    fn tab_never_continues_a_form_in_the_old_field_or_a_new_sheet() {
+        let window = Some(7);
+        assert!(tab_target("AXTextField", false, window, window));
+        assert!(tab_target("AXTextArea", true, window, window));
+        assert!(tab_target("AXLayoutArea", true, window, window));
+        assert!(!tab_target("AXTextField", true, window, window));
+        assert!(!tab_target("AXTextField", false, window, Some(8)));
+        assert!(!tab_target("AXTextField", false, None, None));
+        assert!(!tab_target("AXButton", false, window, window));
     }
 
     #[test]

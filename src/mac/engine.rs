@@ -1014,7 +1014,7 @@ impl Engine {
                 if text.is_empty() {
                     return fail(ErrorCode::InvalidRequest, "nothing to type");
                 }
-                let (el, what) = if no_element {
+                let (mut el, what) = if no_element {
                     take_keyboard(t)?;
                     let focused = || t.app.element("AXFocusedUIElement");
                     let mut el = focused();
@@ -1036,8 +1036,8 @@ impl Engine {
                     let (el, node) = outer(t, self.locate(t, &req.target)?, &["AXComboBox"])?;
                     (el, format!("{:?}", node.name))
                 };
-                let tier = type_into(t, &el, text, no_element)?;
                 let submit = matches!(req.kind, ActionKind::PasteText { submit: true, .. });
+                let tier = type_into(t, &mut el, text, no_element, submit)?;
                 if submit {
                     submit_field(t, &el)?;
                 }
@@ -1713,7 +1713,7 @@ fn typing_for(el: &Ax) -> keys::Typing {
 }
 
 /// `over`: the text takes the place of what is selected in the field, as typing does. Else it goes to the end.
-fn type_into(t: &Target, el: &Ax, text: &str, over: bool) -> Done<&'static str> {
+fn type_into(t: &Target, el: &mut Ax, text: &str, over: bool, submit: bool) -> Done<&'static str> {
     let secret = el.text("AXSubrole").as_deref() == Some("AXSecureTextField");
     let before = el.text("AXValue");
     // Editors in web pages accept a new value without telling the page: they need keys.
@@ -1725,7 +1725,7 @@ fn type_into(t: &Target, el: &Ax, text: &str, over: bool) -> Done<&'static str> 
         && !is_name_box(t, el)
         && el.flag("AXEnabled") != Some(false)
     {
-        let picked = el.selection().filter(|(_, length)| over && *length > 0);
+        let picked = if over { el.selection().filter(|(_, length)| *length > 0) } else { None };
         let want = keys::put_in(old, text, picked);
         // A text view takes an insertion, which keeps its styling and undo history.
         if el.text("AXRole").as_deref() == Some("AXTextArea") && el.settable("AXSelectedText") {
@@ -1759,22 +1759,38 @@ fn type_into(t: &Target, el: &Ax, text: &str, over: bool) -> Done<&'static str> 
     {
         let _ = el.set_caret(old.encode_utf16().count());
     }
-    // Only a text field shows what was typed.
-    let shows = !secret && el.text("AXRole").as_deref().is_some_and(keys::is_text_field);
-    let (here, stays) = (std::cell::RefCell::new(el.clone()), std::cell::Cell::new(false));
-    let pid = |tabbed: bool| {
-        if tabbed && !stays.get() {
-            stays.set(!follow_tab(t, &here));
+    // A Tab can change both the destination and how it takes keys. Confirm each field before leaving it.
+    let mut remaining = text;
+    let (mut old, mut secure, mut soft, mut mode) = (before, secret, page_editor, typing);
+    loop {
+        let split = remaining.split_once('\t');
+        let part = split.map_or(remaining, |(part, _)| part);
+        if !part.is_empty() {
+            input::type_text(|| typing_pid(t, el), part, soft, mode).map_err(typing_error)?;
+            if !secure && let Some(value) = old.take() && el.text("AXRole").as_deref().is_some_and(keys::is_text_field) {
+                confirm_typed(el, &value, part)?;
+            }
         }
-        typing_pid(t, &here.borrow())
-    };
-    input::type_text(pid, text, page_editor, typing).map_err(typing_error)?;
-    // What came after a Tab went to the next fields.
-    let moved = text.contains('\t') && el.flag("AXFocused") != Some(true);
-    let text = if moved { text.split('\t').next().unwrap_or_default() } else { text };
-    let Some(old) = before.filter(|_| shows && !(moved && text.trim().is_empty())) else { return Ok("posted_keys") };
+        let Some((_, rest)) = split else { break };
+        let editor = if el.text("AXRole").as_deref() == Some("AXTextArea") { el.text("AXValue") } else { None };
+        let tab = keys::Chord { flags: 0, key: 48 };
+        typing_pid(t, el).and_then(|pid| input::press_keys(pid, tab)).map_err(typing_error)?;
+        if rest.is_empty() && !submit {
+            break;
+        }
+        *el = follow_tab(t, el, editor.as_deref())?;
+        remaining = rest;
+        secure = el.text("AXSubrole").as_deref() == Some("AXSecureTextField");
+        old = if secure { None } else { el.text("AXValue") };
+        soft = in_page(el) && el.text("AXRole").as_deref() == Some("AXTextArea");
+        mode = typing_for(el);
+    }
+    Ok("posted_keys")
+}
+
+fn confirm_typed(el: &Ax, old: &str, text: &str) -> Done<()> {
     // As long as the field changes, its app is still taking in the keys.
-    let (mut now, mut cut) = (old.clone(), None);
+    let (mut now, mut cut) = (old.to_string(), None);
     while wait_for(600, || match el.text("AXValue") {
         Some(value) if value != now => {
             now = value;
@@ -1782,9 +1798,9 @@ fn type_into(t: &Target, el: &Ax, text: &str, over: bool) -> Done<&'static str> 
         }
         _ => false,
     }) {
-        cut = keys::cut_off(&old, &now, text);
+        cut = keys::cut_off(old, &now, text);
         if cut.is_none() {
-            return Ok("posted_keys");
+            return Ok(());
         }
         if out_of_time() {
             break;
@@ -1860,7 +1876,7 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
                 let backspace = keys::Chord { flags: 0, key: 51 };
                 typing_pid(t, el).and_then(|pid| input::press_keys(pid, backspace)).map_err(typing_error)?;
             } else {
-                input::type_text(|_| typing_pid(t, el), value, page_editor, typing_for(el)).map_err(typing_error)?;
+                input::type_text(|| typing_pid(t, el), value, page_editor, typing_for(el)).map_err(typing_error)?;
             }
             // An editor may keep an empty line.
             if wait_for(600, || el.text("AXValue").is_some_and(|v| v == value || value.is_empty() && v.trim().is_empty())) {
@@ -2092,16 +2108,24 @@ fn typing_pid(t: &Target, el: &Ax) -> Result<i32, String> {
 }
 
 /// The next field, when a Tab has given it the keyboard. Keys that press a button or tick a box are no text.
-fn follow_tab(t: &Target, here: &std::cell::RefCell<Ax>) -> bool {
-    let mut next = None;
-    wait_for(150, || {
-        next = t.app.element("AXFocusedUIElement").filter(|e| *e != *here.borrow());
-        next.is_some()
+fn follow_tab(t: &Target, here: &Ax, editor: Option<&str>) -> Done<Ax> {
+    let next = || t.app.element("AXFocusedUIElement").filter(|e| e != here);
+    // Pages move the keyboard late when the Mac is busy. What is no field for text seldom gives it away at all.
+    let text = here.text("AXRole").as_deref().is_some_and(keys::is_text_field);
+    let (mut moved, mut kept) = (None, false);
+    wait_for(if text { 800 } else { 150 }, || {
+        moved = next();
+        kept = editor.is_some_and(|old| here.text("AXValue").is_some_and(|now| now != old));
+        moved.is_some() || kept
     });
-    let takes = |role: &str| keys::is_text_field(role) || matches!(role, "AXPopUpButton" | "AXIncrementor" | "AXDateField" | "AXDateTimeArea");
-    let Some(next) = next.filter(|e| e.text("AXRole").as_deref().is_some_and(takes)) else { return false };
-    *here.borrow_mut() = next;
-    true
+    let next = moved.unwrap_or_else(|| here.clone());
+    let window = |e: &Ax| e.element("AXWindow").and_then(|w| w.window_id()).or_else(|| e.window_id());
+    let role = next.text("AXRole").unwrap_or_default();
+    if !keys::tab_target(&role, next == *here, window(here), window(&next)) {
+        return Err(typing_error("Tab did not reach another field in this window; some text may already have arrived".into()));
+    }
+    typing_pid(t, &next).map_err(typing_error)?;
+    Ok(next)
 }
 
 fn typing_error(e: String) -> RpcError {
