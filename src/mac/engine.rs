@@ -1496,14 +1496,9 @@ fn out_of_sight() -> RpcError {
         .hint("use scroll_into_view on it, or scroll the list around it, then try again")
 }
 
-/// Chrome shows a control outside the part of the page that can be seen as a line at the edge, one point thin or less.
-fn is_line(r: Rect) -> bool {
-    r.width <= 1 && r.height > 1 || r.height <= 1 && r.width > 1
-}
-
 fn live_rect(el: &Ax) -> Done<Rect> {
     match el.rect() {
-        Some(r) if is_line(r) && in_page(el) => Err(out_of_sight()),
+        Some(r) if roles::is_line(r.width, r.height) && in_page(el) => Err(out_of_sight()),
         Some(r) if !r.is_empty() => Ok(r),
         _ => Err(RpcError::new(ErrorCode::NotFound, "the control has no current position")),
     }

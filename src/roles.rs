@@ -99,6 +99,11 @@ pub fn too_far(before: f64, now: f64, want: f64) -> bool {
     (want - now).abs() > (now - before).abs() * f64::from(STEPS - 1)
 }
 
+/// Chrome shows a control outside the part of a page or list that can be seen as a line at the edge, one point thin or less.
+pub const fn is_line(width: i32, height: i32) -> bool {
+    width <= 1 && height > 1 || height <= 1 && width > 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +125,18 @@ mod tests {
         assert!(!too_far(0.0, 1.0, 40.0));
         assert!(too_far(0.0, 1.0, 41.0));
         assert!(too_far(0.0, -1.0, -41.0));
+    }
+
+    #[test]
+    fn a_control_as_thin_as_a_line_is_out_of_sight_but_a_hidden_box_is_not() {
+        // Rows above and below what a list shows, and a row that hangs out of its left side.
+        assert!(is_line(200, 1));
+        assert!(is_line(200, 0));
+        assert!(is_line(1, 30));
+        assert!(!is_line(57, 17));
+        // Pages hide the box itself behind a switch that they draw.
+        assert!(!is_line(1, 1));
+        assert!(!is_line(0, 0));
     }
 
     #[test]
