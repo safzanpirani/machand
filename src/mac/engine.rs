@@ -23,6 +23,8 @@ const PRESS_WAIT: Duration = Duration::from_millis(1_500);
 /// How long a page that was never read before may take to build its accessibility tree. Meanwhile a
 /// checkbox has no state and a slider no range.
 const PAGE_WAIT: u64 = 3_000;
+/// More children than this are asked for as a group which of them show. Asking each of thousands takes seconds.
+const LONG: usize = 200;
 /// Browsers that build web accessibility only after `AXEnhancedUserInterface` is set.
 const BROWSERS: [&str; 9] = [
     "Google Chrome", "Chromium", "Brave Browser", "Microsoft Edge", "Arc", "Vivaldi", "Opera",
@@ -524,6 +526,9 @@ impl Engine {
                 ["AXExtrasMenuBar"].into_iter().filter_map(|a| t.app.element(a)).collect()
             } else if matches!(fields.role.as_str(), "AXTable" | "AXOutline") && !scope.include_offscreen {
                 fields.visible_rows.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| fields.children.clone())
+            } else if fields.children.len() > LONG && !scope.include_offscreen {
+                let visible = el.elements("AXVisibleChildren").ok().filter(|c| !c.is_empty());
+                visible.unwrap_or_else(|| fields.children.clone())
             } else {
                 fields.children.clone()
             };
