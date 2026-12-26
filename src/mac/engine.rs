@@ -693,8 +693,12 @@ impl Engine {
         // A recycled row or switch can keep its own empty name while its inferred label changes.
         if node.name != *own_name {
             let t = self.target(hwnd)?;
-            let (nodes, elements, _) = self.walk(&t, ObserveScope { max_nodes: 5_000, max_depth: 64, include_offscreen: true, traverse_document: true })?;
-            if !nodes.iter().zip(elements).any(|(n, live)| live.el == *el && n.name == node.name && n.role == node.role) {
+            // Read as the listing was: from the top, a long table fills the reading before it comes to the rows that show.
+            let found = |include_offscreen: bool| -> Done<bool> {
+                let (nodes, elements, _) = self.walk(&t, ObserveScope { max_nodes: 5_000, max_depth: 64, include_offscreen, traverse_document: true })?;
+                Ok(nodes.iter().zip(elements).any(|(n, live)| live.el == *el && n.name == node.name && n.role == node.role))
+            };
+            if !found(node.offscreen)? && !found(!node.offscreen)? {
                 return Err(stale());
             }
         }
