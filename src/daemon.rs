@@ -419,9 +419,11 @@ fn run_batch(batch: &BatchRequest, others: &mut Vec<WindowMatch>, deadline: Inst
         {
             default = *hwnd;
         }
-        let unmet = matches!(done, Ok(ResponsePayload::WaitChange { satisfied: false, .. }));
         let (result, error) = match done {
-            Ok(payload) => (Some(payload), unmet.then(|| RpcError::new(ErrorCode::Timeout, "the condition was not met in time"))),
+            Ok(payload) => {
+                let unmet = crate::multi::unmet(s, &payload);
+                (Some(payload), unmet)
+            }
             Err(e) => (None, Some(e)),
         };
         let ok = error.is_none();

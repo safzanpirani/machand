@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use std::io::{self, Write};
+use winhand_proto::protocol::{BatchStep, ErrorCode, ResponsePayload, RpcError};
 use winhand_proto::wire::{MAX_HEADER_BYTES, WireError, write_frame};
 
 /// Count escaped JSON bytes without allocating another copy of a window listing.
@@ -55,6 +56,21 @@ pub fn collect(answers: impl Iterator<Item = Value>) -> Vec<Value> {
     replies
 }
 
+/// Why a batch step that ran has failed all the same: what it was told to wait for did not come.
+pub fn unmet(step: &BatchStep, result: &ResponsePayload) -> Option<RpcError> {
+    match (step, result) {
+        (_, ResponsePayload::WaitChange { satisfied: false, .. }) => {
+            Some(RpcError::new(ErrorCode::Timeout, "the condition was not met in time"))
+        }
+        // Without wait_window an app may well start and show nothing.
+        (BatchStep::Launch(launch), ResponsePayload::Launch { hwnd: None, .. }) if launch.wait_window.is_some() => Some(
+            RpcError::new(ErrorCode::Timeout, format!("opened {:?}, but no window matching wait_window appeared in time", launch.path))
+                .hint("list the windows, then correct wait_window or give a longer timeout_ms"),
+        ),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,6 +95,18 @@ mod tests {
         assert_eq!(replies[2]["error"]["retryable"], false);
         let frame = json!({"ok":true,"id":u64::MAX,"elapsed_ms":u64::MAX,"result":{"kind":"multi","replies":replies}});
         write_frame(&mut io::sink(), &frame, &[]).unwrap();
+    }
+
+    #[test]
+    fn a_launch_fails_only_when_the_window_it_was_told_to_wait_for_is_missing() {
+        let launch = |step: Value, result: Value| {
+            unmet(&serde_json::from_value(step).unwrap(), &serde_json::from_value(result).unwrap()).map(|e| e.code)
+        };
+        let named = json!({"step":"launch","path":"Notes","wait_window":{"title":"Shopping"}});
+        let none = json!({"kind":"launch","new_window":false});
+        assert_eq!(launch(named.clone(), none.clone()), Some(ErrorCode::Timeout));
+        assert_eq!(launch(named, json!({"kind":"launch","new_window":false,"hwnd":7})), None);
+        assert_eq!(launch(json!({"step":"launch","path":"Notes"}), none), None);
     }
 
     #[test]
