@@ -289,6 +289,8 @@ pub fn front_look() -> Option<bool> {
 struct Listed {
     el: Ax,
     own_name: String,
+    /// The row that supplied an otherwise unnamed control's label.
+    named_by: Option<usize>,
 }
 
 pub struct Engine {
@@ -487,13 +489,17 @@ impl Engine {
     }
 
     fn walk(&self, t: &Target, scope: ObserveScope) -> Done<(Vec<UiNode>, Vec<Listed>, bool)> {
+        Self::walk_from(t, scope, None)
+    }
+
+    fn walk_from(t: &Target, scope: ObserveScope, row: Option<&Ax>) -> Done<(Vec<UiNode>, Vec<Listed>, bool)> {
         let mut nodes: Vec<UiNode> = Vec::new();
         let mut elements = Vec::new();
         let mut truncated = false;
         let mut probes = 200;
         let keyboard = t.app.element("AXFocusedUIElement");
         // The last field says the element is an item of a list, which some apps call a plain group.
-        let mut stack = vec![(t.root.clone(), 0u16, t.rect, false)];
+        let mut stack = vec![(row.unwrap_or(&t.root).clone(), 0u16, t.rect, row.is_some())];
         while let Some((el, depth, clip, listed)) = stack.pop() {
             // The time limit of accessibility counts for one call. An app that is only slow can take minutes for a window.
             in_time()?;
@@ -515,7 +521,7 @@ impl Engine {
             if offscreen && !scope.include_offscreen {
                 continue;
             }
-            let children = if depth == 0 && t.hwnd & MENU_BAR != 0 {
+            let children = if depth == 0 && row.is_none() && t.hwnd & MENU_BAR != 0 {
                 // An app stands for its menu bar item: its own menu bar and windows are elsewhere.
                 ["AXExtrasMenuBar"].into_iter().filter_map(|a| t.app.element(a)).collect()
             } else if matches!(fields.role.as_str(), "AXTable" | "AXOutline") && !scope.include_offscreen {
@@ -546,7 +552,7 @@ impl Engine {
                 node.role = "ListItem".into();
                 node.actions = vec!["select".into()];
             }
-            elements.push(Listed { el, own_name: node.name.clone() });
+            elements.push(Listed { el, own_name: node.name.clone(), named_by: None });
             nodes.push(node);
             if depth >= scope.max_depth || (is_document && !scope.traverse_document) {
                 truncated |= !children.is_empty();
@@ -554,7 +560,7 @@ impl Engine {
             }
             stack.extend(children.into_iter().rev().map(|c| (c, depth + 1, clip, is_list)));
         }
-        name_rows(&mut nodes);
+        name_rows(&mut nodes, &mut elements);
         Ok((nodes, elements, truncated))
     }
 
@@ -688,7 +694,8 @@ impl Engine {
                 .hint("observe the window again")
         };
         let listed = self.elements.iter().find(|(h, e, _)| *h == hwnd && *e == epoch);
-        let Listed { el, own_name } = listed.and_then(|(_, _, all)| all.get(node.index)).ok_or_else(stale)?;
+        let all = &listed.ok_or_else(stale)?.2;
+        let Listed { el, own_name, named_by } = all.get(node.index).ok_or_else(stale)?;
         let fields = el.fields().map_err(|e| match e {
             AxFailure::NoAnswer => read_error(e),
             _ => stale(),
@@ -707,16 +714,16 @@ impl Engine {
                 return Err(stale());
             }
         }
-        // A recycled row or switch can keep its own empty name while its inferred label changes. Reading the window again
-        // for that takes as long as the reading that has just ended.
-        if !fresh && node.name != *own_name {
+        // Even a new listing can take seconds after reading this row. Recheck its label and that it still contains
+        // the control. For an older listing, also check that the row still belongs to the window.
+        if let Some(index) = *named_by {
             let t = self.target(hwnd)?;
-            // Read as the listing was: from the top, a long table fills the reading before it comes to the rows that show.
+            let row = fresh.then(|| &all[index].el);
             let found = |include_offscreen: bool| -> Done<bool> {
-                let (nodes, elements, _) = self.walk(&t, ObserveScope { max_nodes: 5_000, max_depth: 64, include_offscreen, traverse_document: true })?;
+                let (nodes, elements, _) = Self::walk_from(&t, ObserveScope { max_nodes: 5_000, max_depth: 64, include_offscreen, traverse_document: true }, row)?;
                 Ok(nodes.iter().zip(elements).any(|(n, live)| live.el == *el && n.name == node.name && n.role == node.role))
             };
-            if !found(node.offscreen)? && !found(!node.offscreen)? {
+            if !found(fresh || node.offscreen)? && (fresh || !found(!node.offscreen)?) {
                 return Err(stale());
             }
         }
@@ -1272,7 +1279,7 @@ fn lacks_page(nodes: &[UiNode]) -> bool {
 
 /// Rows seldom have a name, and neither do the switches in them: what they mean is the text beside
 /// them. Name both after the first text of the row.
-fn name_rows(nodes: &mut [UiNode]) {
+fn name_rows(nodes: &mut [UiNode], elements: &mut [Listed]) {
     for row in 0..nodes.len() {
         if press_of(&nodes[row].role) != Press::Select {
             continue;
@@ -1287,6 +1294,7 @@ fn name_rows(nodes: &mut [UiNode]) {
         for (i, node) in nodes[row..end].iter_mut().enumerate() {
             if node.name.is_empty() && (i == 0 || press_of(&node.role) == Press::Press) {
                 node.name.clone_from(&text);
+                elements[row + i].named_by = Some(row);
             }
         }
     }
