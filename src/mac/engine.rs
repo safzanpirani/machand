@@ -1502,6 +1502,7 @@ fn press(t: &Target, el: &Ax, role: &str, what: &str) -> Done<(&'static str, Str
     let watch = Watch::new(t.pid);
     el.set_timeout(PRESS_WAIT);
     let before = if role == "CheckBox" { box_state(el) } else { None };
+    in_time()?;
     let (tier, done, result) = if press_of(role) == Press::Select {
         match select(el) {
             // Rows in web pages and some lists take a press instead.
@@ -1570,6 +1571,7 @@ fn aim(t: &Target, el: &Ax, at: Option<Point>) -> Done<(input::Spot, Vec<Ax>)> {
     let mut around: Vec<Ax> = Vec::new();
     let mut next = el.element("AXParent");
     while let Some(holder) = next.filter(|_| !seen.is_empty() && around.len() < 64) {
+        in_time()?;
         let role = holder.text("AXRole").unwrap_or_default();
         if matches!(role.as_str(), "AXScrollArea" | "AXWebArea")
             && let Some(view) = holder.rect().filter(|r| !r.is_empty())
@@ -1607,7 +1609,7 @@ fn cover(t: &Target, el: &Ax, around: &[Ax], spot: input::Spot) -> Option<String
     }
     let mut found = None;
     for _ in 0..64 {
-        if hit == *el {
+        if out_of_time() || hit == *el {
             return None;
         }
         // Without an element around both, nothing is known about how they lie.
@@ -1678,6 +1680,8 @@ fn click_on(t: &Target, el: &Ax, at: Option<Point>, button: MouseButton, count: 
 fn click(t: &Target, spot: input::Spot, button: MouseButton, count: u8) -> Done<(&'static str, String)> {
     let at = spot.screen;
     let watch = Watch::new(t.pid);
+    in_time()?;
+    front_use(spot.pid);
     input::click(spot, button, count).map_err(|e| RpcError::new(ErrorCode::Unsupported, e))?;
     Ok((
         "posted_click",
