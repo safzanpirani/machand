@@ -1635,17 +1635,30 @@ fn click_on(t: &Target, el: &Ax, at: Option<Point>, button: MouseButton, count: 
     {
         let (x, y) = (r.width.min(16) / 2, 8);
         let places = [spot.screen, CGPoint { x: f64::from(r.x + x), y: f64::from(r.bottom() - y) }, CGPoint { x: f64::from(r.right() - x), y: f64::from(r.y + y) }];
-        for place in places {
+        let (mut confirmed, mut hole) = (None, false);
+        for (n, place) in places.into_iter().enumerate() {
+            in_time()?;
             let hit = || t.app.at(place.x, place.y);
             // The first answer of a browser is by the outline of the link, the next one by its lines.
             hit();
             std::thread::sleep(Duration::from_millis(60));
-            if std::iter::successors(hit(), |e| e.element("AXParent")).take(8).any(|e| e == *el)
+            let there = hit();
+            hole |= n == 0 && there.as_ref().is_some_and(|e| around.contains(e));
+            if std::iter::successors(there, |e| e.element("AXParent")).take(64).take_while(|_| !out_of_time()).any(|e| e == *el)
                 && let Ok(found) = aim(t, el, Some(Point::new(place.x as i32, place.y as i32)))
             {
-                (spot, around) = found;
+                confirmed = Some(found);
                 break;
             }
+        }
+        match confirmed {
+            Some(found) => (spot, around) = found,
+            None if hole => {
+                return Err(RpcError::new(ErrorCode::StaleCapture, "no point on the link could be confirmed; nothing was clicked")
+                    .hint("invoke the link instead"));
+            }
+            // A card can lie over the link that it makes clickable. Whether that takes the click is judged below.
+            None => {}
         }
     }
     let mut over = None;
