@@ -121,10 +121,22 @@ pub fn typing(role: &str, has_text_range: bool) -> Typing {
 /// What a field holds after `text` has taken the place of `picked`, a start and a length in UTF-16 units. Without that, or
 /// when it does not fit the old text, `text` goes to the end.
 pub fn put_in(old: &str, text: &str, picked: Option<(usize, usize)>) -> String {
-    let units: Vec<u16> = old.encode_utf16().collect();
-    let parts = picked.and_then(|(start, length)| Some((units.get(..start)?, units.get(start.checked_add(length)?..)?)));
-    let Some((left, right)) = parts else { return format!("{old}{text}") };
-    format!("{}{text}{}", String::from_utf16_lossy(left), String::from_utf16_lossy(right))
+    // A stale range can even split a surrogate pair. Never replace half a character with U+FFFD.
+    fn split(s: &str, mut units: usize) -> Option<(&str, &str)> {
+        for (i, c) in s.char_indices() {
+            if units == 0 {
+                return Some(s.split_at(i));
+            }
+            units = units.checked_sub(c.len_utf16())?;
+        }
+        (units == 0).then_some((s, ""))
+    }
+    let parts = picked.and_then(|(start, length)| {
+        let (left, tail) = split(old, start)?;
+        Some((left, split(tail, length)?.1))
+    });
+    let (left, right) = parts.unwrap_or((old, ""));
+    format!("{left}{text}{right}")
 }
 
 /// How many characters a field took when it took only the beginning of `text`: a page may allow no more. White space
@@ -246,6 +258,8 @@ mod tests {
         // A range that belongs to another text.
         assert_eq!(put_in("old", "new", Some((2, 9))), "oldnew");
         assert_eq!(put_in("old", "new", Some((usize::MAX, 1))), "oldnew");
+        assert_eq!(put_in("a🙂b", "c", Some((1, 1))), "a🙂bc");
+        assert_eq!(put_in("a🙂b", "c", Some((2, 1))), "a🙂bc");
     }
 
     #[test]
