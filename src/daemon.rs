@@ -5,28 +5,34 @@ use crate::{front, hands};
 use crate::mac::engine::{Engine, awake, front_begin, front_look, front_step, launch, leave_opened, settle, wait_change};
 use crate::mac::{input, screen};
 use crate::socket_path;
+use crate::turns::{Held, Turns};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use winhand_proto::protocol::*;
 use winhand_proto::wire::{read_frame_bounded, write_frame};
 
-static ENGINE: OnceLock<Mutex<Engine>> = OnceLock::new();
+static ENGINE: OnceLock<Turns<Engine>> = OnceLock::new();
 static STARTED: OnceLock<Instant> = OnceLock::new();
 static HANDS: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 type Done<T> = Result<T, RpcError>;
 
-fn engine() -> &'static Mutex<Engine> {
-    ENGINE.get_or_init(|| Mutex::new(Engine::new()))
+fn engine() -> &'static Turns<Engine> {
+    ENGINE.get_or_init(|| Turns::new(Engine::new()))
 }
 
-fn locked_engine() -> std::sync::MutexGuard<'static, Engine> {
-    engine().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Another request can hold the engine for as long as it types.
+fn locked_engine(deadline: Instant) -> Done<Held<'static, Engine>> {
+    engine().take(deadline).ok_or_else(|| {
+        RpcError::new(ErrorCode::Timeout, "MacHand was busy with another request until the time ran out; this step was not started")
+            .retryable(true)
+            .hint("send it again, with a longer deadline")
+    })
 }
 
 pub fn serve() -> Result<(), String> {
@@ -135,7 +141,7 @@ fn multi(mut request: Value, deadline: Instant) -> Done<Vec<Value>> {
     // Watching starts before the first step, so that no reaction is missed.
     let app = if let Some(hwnd) = watched {
         ready(deadline)?;
-        locked_engine().app(hwnd).ok()
+        locked_engine(deadline)?.app(hwnd).ok()
     } else {
         None
     };
@@ -197,7 +203,7 @@ fn own_request(op: &Value, deadline: Instant) -> Option<Done<Value>> {
         "raise" => Some((|| {
             ready(deadline)?;
             let window: Option<WindowSelector> = serde_json::from_value(op["window"].clone()).unwrap_or(None);
-            let mut engine = locked_engine();
+            let mut engine = locked_engine(deadline)?;
             let (hwnd, _) = engine.resolve(op["hwnd"].as_u64().unwrap_or(0), window.as_ref())?;
             in_time(deadline)?;
             let raised = engine.raise(hwnd)?;
@@ -208,7 +214,7 @@ fn own_request(op: &Value, deadline: Instant) -> Option<Done<Value>> {
             let path: Vec<String> = serde_json::from_value(op["path"].clone())
                 .map_err(|_| RpcError::new(ErrorCode::InvalidRequest, r#"menu needs "path": ["File", "New"]"#))?;
             let window: Option<WindowSelector> = serde_json::from_value(op["window"].clone()).unwrap_or(None);
-            let mut engine = locked_engine();
+            let mut engine = locked_engine(deadline)?;
             let (hwnd, _) = engine.resolve(op["hwnd"].as_u64().unwrap_or(0), window.as_ref())?;
             in_time(deadline)?;
             let detail = engine.menu(hwnd, &path);
@@ -267,14 +273,14 @@ fn run(op: &RequestOp, others: &mut Vec<WindowMatch>, deadline: Instant) -> Done
             ready(deadline)?;
             match op {
                 RequestOp::Windows { include_minimized } => {
-                    plain(ResponsePayload::Windows { windows: locked_engine().windows(*include_minimized) })
+                    plain(ResponsePayload::Windows { windows: locked_engine(deadline)?.windows(*include_minimized) })
                 }
                 RequestOp::Capture(req) => {
                     if !screen::can_record() {
                         return Err(RpcError::new(ErrorCode::Unauthorized, "MacHand has no Screen Recording permission")
                             .hint("System Settings > Privacy & Security > Screen & System Audio Recording: turn on MacHand"));
                     }
-                    let mut engine = locked_engine();
+                    let mut engine = locked_engine(deadline)?;
                     let hwnd = pick(&mut engine, req.hwnd.unwrap_or(0), req.window.as_ref(), others)?;
                     engine.capture(&CaptureRequest { hwnd: Some(hwnd), ..req.clone() })
                 }
@@ -283,9 +289,9 @@ fn run(op: &RequestOp, others: &mut Vec<WindowMatch>, deadline: Instant) -> Done
                 RequestOp::Find(r) => plain(step(&BatchStep::Find(r.clone()), 0, others, deadline)?),
                 RequestOp::WaitChange(r) => plain(step(&BatchStep::Wait(r.clone()), 0, others, deadline)?),
                 RequestOp::Act(r) => {
-                    let mut engine = locked_engine();
+                    let mut engine = locked_engine(deadline)?;
                     let hwnd = pick(&mut engine, r.hwnd, r.window.as_ref(), others)?;
-                    let mut engine = before_act(engine, hwnd, &r.target, &r.kind);
+                    let mut engine = before_act(engine, hwnd, &r.target, &r.kind, deadline)?;
                     in_time(deadline)?;
                     front_step(front::asks_focus(&r.kind));
                     let done = engine.act(&ActRequest { hwnd, window: None, ..r.clone() });
@@ -306,14 +312,14 @@ fn pick(engine: &mut Engine, hwnd: u64, window: Option<&WindowSelector>, others:
 }
 
 /// Pick the window only once. Release the engine before any socket I/O, then let act find the control as usual.
-fn before_act(engine: std::sync::MutexGuard<'static, Engine>, hwnd: u64, target: &ElementTarget, kind: &ActionKind) -> std::sync::MutexGuard<'static, Engine> {
+fn before_act(engine: Held<'static, Engine>, hwnd: u64, target: &ElementTarget, kind: &ActionKind, deadline: Instant) -> Done<Held<'static, Engine>> {
     let mut held = Some(engine);
     hands::show(kind, || {
         let at = held.as_ref()?.place(hwnd, target, kind)?;
         drop(held.take());
         Some((hwnd, at))
     });
-    held.unwrap_or_else(locked_engine)
+    held.map_or_else(|| locked_engine(deadline), Ok)
 }
 
 /// Run one step, and give the front back if an app in use took it by itself.
@@ -333,32 +339,32 @@ fn run_step(step: &BatchStep, default: u64, others: &mut Vec<WindowMatch>, deadl
     in_time(deadline)?;
     let mut window = |hwnd: u64, selector: Option<&WindowSelector>| {
         let hwnd = if hwnd == 0 && selector.is_none() { default } else { hwnd };
-        pick(&mut locked_engine(), hwnd, selector, others)
+        pick(&mut *locked_engine(deadline)?, hwnd, selector, others)
     };
     match step {
         BatchStep::Observe(r) => {
             let hwnd = window(r.hwnd, r.window.as_ref())?;
-            locked_engine().observe(&ObserveRequest { hwnd, window: None, ..r.clone() })
+            locked_engine(deadline)?.observe(&ObserveRequest { hwnd, window: None, ..r.clone() })
         }
         BatchStep::Find(r) => {
             let hwnd = window(r.hwnd, r.window.as_ref())?;
-            locked_engine().find(&FindRequest { hwnd, window: None, ..r.clone() })
+            locked_engine(deadline)?.find(&FindRequest { hwnd, window: None, ..r.clone() })
         }
         BatchStep::Wait(r) => {
             let hwnd = window(r.hwnd, r.window.as_ref())?;
             let timeout_ms = r.timeout_ms.min(deadline.saturating_duration_since(Instant::now()).as_millis() as u64);
-            wait_change(engine(), &WaitChangeRequest { hwnd, window: None, timeout_ms, ..r.clone() })
+            wait_change(&engine().bare, &WaitChangeRequest { hwnd, window: None, timeout_ms, ..r.clone() })
         }
         BatchStep::FocusWindow(r) => {
             let hwnd = window(r.hwnd, r.window.as_ref())?;
-            let mut engine = locked_engine();
+            let mut engine = locked_engine(deadline)?;
             in_time(deadline)?;
             engine.focus_window(hwnd)
         }
-        BatchStep::Launch(r) => launch(engine(), r, deadline),
+        BatchStep::Launch(r) => launch(&engine().bare, r, deadline),
         BatchStep::Act(a) => {
             let hwnd = window(a.hwnd, a.window.as_ref())?;
-            let mut engine = before_act(locked_engine(), hwnd, &a.target, &a.kind);
+            let mut engine = before_act(locked_engine(deadline)?, hwnd, &a.target, &a.kind, deadline)?;
             in_time(deadline)?;
             let done = engine.act(&ActRequest {
                 hwnd,
@@ -381,7 +387,7 @@ fn run_batch(batch: &BatchRequest, others: &mut Vec<WindowMatch>, deadline: Inst
         return Err(RpcError::new(ErrorCode::InvalidRequest, "batch requires 1..=64 steps"));
     }
     let named = batch.hwnd != 0 || batch.window.is_some();
-    let mut default = if named { pick(&mut locked_engine(), batch.hwnd, batch.window.as_ref(), others)? } else { 0 };
+    let mut default = if named { pick(&mut *locked_engine(deadline)?, batch.hwnd, batch.window.as_ref(), others)? } else { 0 };
     let mut results = Vec::with_capacity(batch.steps.len());
     let mut failed_step = None;
     for (index, s) in batch.steps.iter().enumerate() {
