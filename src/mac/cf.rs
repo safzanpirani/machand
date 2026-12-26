@@ -1,10 +1,16 @@
 //! The few CoreFoundation calls the daemon needs, behind one owning reference.
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::c_void;
 use std::ptr;
 
 pub type CFTypeRef = *const c_void;
 type CFIndex = isize;
+
+#[repr(C)]
+struct CFRange {
+    location: CFIndex,
+    length: CFIndex,
+}
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -29,8 +35,7 @@ unsafe extern "C" {
         external: bool,
     ) -> CFTypeRef;
     fn CFStringGetLength(s: CFTypeRef) -> CFIndex;
-    fn CFStringGetMaximumSizeForEncoding(len: CFIndex, encoding: u32) -> CFIndex;
-    fn CFStringGetCString(s: CFTypeRef, buf: *mut c_char, size: CFIndex, encoding: u32) -> bool;
+    fn CFStringGetCharacters(s: CFTypeRef, range: CFRange, buf: *mut u16);
     fn CFBooleanGetValue(b: CFTypeRef) -> bool;
     fn CFNumberGetValue(n: CFTypeRef, kind: CFIndex, out: *mut c_void) -> bool;
     fn CFNumberCreate(alloc: CFTypeRef, kind: CFIndex, value: *const c_void) -> CFTypeRef;
@@ -147,12 +152,11 @@ impl Cf {
                 return None;
             }
         };
-        let size = unsafe { CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), UTF8) } + 1;
-        let mut buf = vec![0u8; usize::try_from(size).ok()?];
-        if !unsafe { CFStringGetCString(s, buf.as_mut_ptr().cast(), size, UTF8) } {
-            return None;
-        }
-        CStr::from_bytes_until_nul(&buf).ok().map(|c| c.to_string_lossy().into_owned())
+        // UTF-16, because a text cut inside an emoji has no UTF-8 form, and a C string ends at a zero character.
+        let length = unsafe { CFStringGetLength(s) };
+        let mut units = vec![0u16; usize::try_from(length).ok()?];
+        unsafe { CFStringGetCharacters(s, CFRange { location: 0, length }, units.as_mut_ptr()) };
+        Some(String::from_utf16_lossy(&units))
     }
 
     pub fn as_bool(&self) -> Option<bool> {
