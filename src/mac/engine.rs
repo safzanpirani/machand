@@ -744,7 +744,8 @@ impl Engine {
         Ok(el.clone())
     }
 
-    fn locate(&mut self, hwnd: u64, target: &ElementTarget) -> Done<(Ax, UiNode)> {
+    fn locate(&mut self, t: &Target, target: &ElementTarget) -> Done<(Ax, UiNode)> {
+        let hwnd = t.hwnd;
         match target {
             ElementTarget::Token { token, expect_role, expect_name } => {
                 let parsed = SnapshotToken::parse(token).ok_or_else(|| {
@@ -768,26 +769,30 @@ impl Engine {
             ElementTarget::Locator { name, .. } => {
                 // The latest listing may be old, partial or limited to what is on screen: when it
                 // has no such control, or the control changed since, read the whole window once.
-                if self.ledger.latest(hwnd).is_some()
-                    && let Ok(found) = self.locate_listed(hwnd, target, false)
-                {
-                    return Ok(found);
+                let mut visible_first = name.as_deref().is_some_and(|n| !n.is_empty());
+                if self.ledger.latest(hwnd).is_some() {
+                    match self.locate_listed(hwnd, target, false) {
+                        Ok(found) => return Ok(found),
+                        // A smaller reading cannot resolve an ambiguity in the larger one.
+                        Err(e) if e.code == ErrorCode::AmbiguousTarget => visible_first = false,
+                        _ => {}
+                    }
                 }
-                // What shows comes first: a list of a thousand rows takes seconds to its end. A page does not say what shows.
-                let pid = u32::try_from(hwnd).ok().and_then(screen::window).map(|w| w.pid);
-                if pid.is_some_and(|pid| !self.web.contains(&pid)) {
-                    self.observe(&ObserveRequest { include_offscreen: false, ..whole(hwnd) })?;
+                // A page does not say what shows, even on the first request before web accessibility was enabled.
+                let web = self.enable_web(t);
+                if visible_first && t.window().is_some() && !web {
+                    self.refresh(&ObserveRequest { include_offscreen: false, ..whole(hwnd) })?;
                     match self.locate_listed(hwnd, target, true) {
-                        Ok(found) if name.as_deref().is_none_or(|n| n == found.1.name) => return Ok(found),
+                        Ok(found) if name.as_ref() == Some(&found.1.name) => return Ok(found),
                         Err(e) if e.code == ErrorCode::AmbiguousTarget => return Err(e),
                         _ => {}
                     }
                 }
-                self.observe(&whole(hwnd))?;
+                self.refresh(&whole(hwnd))?;
                 match self.locate_listed(hwnd, target, true) {
                     // A long table can fill that reading before it comes to the rows that show now.
-                    Err(e) if e.code == ErrorCode::NotFound && self.ledger.latest(hwnd).is_some_and(|s| s.truncated) => {
-                        self.observe(&ObserveRequest { include_offscreen: false, ..whole(hwnd) })?;
+                    Err(e) if e.code == ErrorCode::NotFound && !web && self.ledger.latest(hwnd).is_some_and(|s| s.truncated) => {
+                        self.refresh(&ObserveRequest { include_offscreen: false, ..whole(hwnd) })?;
                         self.locate_listed(hwnd, target, true).map_err(|shown| if shown.code == ErrorCode::NotFound { e } else { shown })
                     }
                     done => done,
@@ -923,7 +928,7 @@ impl Engine {
                         done => done,
                     };
                 }
-                let (el, node) = self.locate(t.hwnd, &req.target)?;
+                let (el, node) = self.locate(t, &req.target)?;
                 match press(t, &el, &node.role, &format!("{:?}", node.name)) {
                     Err(e) if e.code == ErrorCode::Unsupported => {
                         click_on(t, &el, None, MouseButton::Left, 1)
@@ -935,7 +940,7 @@ impl Engine {
                 }
             }
             ActionKind::Select => {
-                let (el, node) = self.locate(t.hwnd, &req.target)?;
+                let (el, node) = self.locate(t, &req.target)?;
                 select(&el).map_err(|e| act_error(e, &node))?;
                 Ok(("ax_select", format!("selected {:?}", node.name)))
             }
@@ -944,13 +949,13 @@ impl Engine {
                     click(t, t.spot(self.point(t, x, y, expect_frame)?)?, *button, *count)
                 }
                 _ => {
-                    let (el, _) = self.locate(t.hwnd, &req.target)?;
+                    let (el, _) = self.locate(t, &req.target)?;
                     click_on(t, &el, None, *button, *count)
                 }
             },
             ActionKind::Expand | ActionKind::Collapse => {
                 let open = matches!(req.kind, ActionKind::Expand);
-                let (el, node) = outer(self.locate(t.hwnd, &req.target)?, &[("AXRow", "TreeItem"), ("AXComboBox", "ComboBox")]);
+                let (el, node) = outer(self.locate(t, &req.target)?, &[("AXRow", "TreeItem"), ("AXComboBox", "ComboBox")]);
                 let flags = ["AXDisclosing", "AXExpanded"];
                 // Only what the element names is a state, and only what it lets one set can be set: Chrome answers for
                 // every control, and both Chrome and AppKit accept a value that they then drop.
@@ -989,16 +994,16 @@ impl Engine {
                 Err(unconfirmed(&format!("that {:?} {}", node.name, if open { "opened" } else { "closed" })))
             }
             ActionKind::ScrollIntoView => {
-                let (el, node) = self.locate(t.hwnd, &req.target)?;
+                let (el, node) = self.locate(t, &req.target)?;
                 el.perform("AXScrollToVisible").map_err(|e| act_error(e, &node))?;
                 Ok(("ax_scroll", format!("scrolled {:?} into view", node.name)))
             }
             ActionKind::SetRangeValue { value } => {
-                let (el, node) = self.locate(t.hwnd, &req.target)?;
+                let (el, node) = self.locate(t, &req.target)?;
                 set_range(t, &el, &node, *value)
             }
             ActionKind::SetValue { value, submit } => {
-                let (el, node) = outer(self.locate(t.hwnd, &req.target)?, &[("AXComboBox", "ComboBox")]);
+                let (el, node) = outer(self.locate(t, &req.target)?, &[("AXComboBox", "ComboBox")]);
                 let done = set_value(t, &el, &node, value)?;
                 if *submit {
                     submit_field(t, &el)?;
@@ -1028,7 +1033,7 @@ impl Engine {
                     keyboard_pid(t, Some(&el))?;
                     (el, "the focused field".to_string())
                 } else {
-                    let (el, node) = outer(self.locate(t.hwnd, &req.target)?, &[("AXComboBox", "ComboBox")]);
+                    let (el, node) = outer(self.locate(t, &req.target)?, &[("AXComboBox", "ComboBox")]);
                     (el, format!("{:?}", node.name))
                 };
                 let tier = type_into(t, &el, text, no_element)?;
@@ -1043,7 +1048,7 @@ impl Engine {
                 let field = if no_element {
                     None
                 } else {
-                    let (el, _) = self.locate(t.hwnd, &req.target)?;
+                    let (el, _) = self.locate(t, &req.target)?;
                     keys_to(t, &el)?;
                     Some(el)
                 };
@@ -1077,7 +1082,7 @@ impl Engine {
                     ElementTarget::Focused => t.spot(t.rect.center())?,
                     ElementTarget::Point { x, y, expect_frame } => t.spot(self.point(t, x, y, expect_frame)?)?,
                     _ => {
-                        let (el, _) = self.locate(t.hwnd, &req.target)?;
+                        let (el, _) = self.locate(t, &req.target)?;
                         aim(t, &el, None)?.0
                     }
                 };
@@ -1097,7 +1102,7 @@ impl Engine {
                 Ok(("window_place", format!("window now at ({}, {}) {}x{}", r.x, r.y, r.width, r.height)))
             }
             ActionKind::Locate => {
-                let (el, node) = self.locate(t.hwnd, &req.target)?;
+                let (el, node) = self.locate(t, &req.target)?;
                 let at = live_rect(&el)?.center();
                 Ok(("locate", format!("{:?} at {},{}", node.name, at.x, at.y)))
             }
