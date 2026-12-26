@@ -921,12 +921,36 @@ impl Engine {
                 let open = matches!(req.kind, ActionKind::Expand);
                 let (el, node) = self.locate(t.hwnd, &req.target)?;
                 let name = if el.settable("AXDisclosing") { "AXDisclosing" } else { "AXExpanded" };
-                match el.set(name, &Cf::bool(open)) {
-                    Ok(()) => Ok(("ax_expand", format!("{} {:?}", if open { "opened" } else { "closed" }, node.name))),
-                    Err(_) if el.flag(name) == Some(open) => Ok(("ax_expand", format!("{:?} was already so", node.name))),
-                    Err(AxFailure::Unsupported) => press(t, &el, &node.role, &format!("{:?}", node.name)),
-                    Err(e) => Err(act_error(e, &node)),
+                let triangle = el.text("AXRole").as_deref() == Some("AXDisclosureTriangle");
+                // A triangle says it like a box does.
+                let state = || {
+                    if triangle { box_state(&el).map(|v| v != 0) } else { el.flag(name).or_else(|| el.flag("AXDisclosing")) }
+                };
+                let before = state();
+                if before == Some(open) {
+                    return Ok(("ax_expand", format!("{:?} was already so", node.name)));
                 }
+                let lists = opens_menu(&node.role) || node.role == "ComboBox";
+                let done = match el.set(name, &Cf::bool(open)) {
+                    Ok(()) => ("ax_expand", format!("{} {:?}", if open { "opened" } else { "closed" }, node.name)),
+                    // A press turns it around, so it is only right when the state is the other one, or a list is to open.
+                    Err(AxFailure::Unsupported) if before.is_some() || open && lists => {
+                        press(t, &el, &node.role, &format!("{:?}", node.name))?
+                    }
+                    Err(AxFailure::Unsupported) => {
+                        return Err(RpcError::new(ErrorCode::Unsupported, format!("{} {:?} does not say whether it is open; nothing was pressed", node.role, node.name))
+                            .hint("look at the window, and invoke it if a press is what you want"));
+                    }
+                    Err(e) => return Err(act_error(e, &node)),
+                };
+                // What a page draws anew has no state for a moment, but it is no longer the old one.
+                let took = || state().map_or(before.is_some(), |now| now == open);
+                // An open list may hold its app, so what opened is taken from the press.
+                let pressed = done.0 != "ax_expand" && before.is_none() || done.1.contains("; opened");
+                if pressed || wait_for(600, took) {
+                    return Ok(done);
+                }
+                Err(unconfirmed(&format!("that {:?} {}", node.name, if open { "opened" } else { "closed" })))
             }
             ActionKind::ScrollIntoView => {
                 let (el, node) = self.locate(t.hwnd, &req.target)?;
@@ -1404,7 +1428,7 @@ fn press(t: &Target, el: &Ax, role: &str, what: &str) -> Done<(&'static str, Str
             let mut text = watch.report(Duration::from_millis(wait));
             // Some boxes take the press and stay as they are. Others ask first, and may open their question late.
             if before.is_some() && !text.contains("; opened") && !wait_for(400, || box_state(el) != before) {
-                text += &watch.opened().map_or(SAME.into(), |o| format!("; {o}"));
+                text += &watch.opened().map_or(SAME.to_string(), |o| format!("; {o}"));
             }
             Ok((tier, format!("{done} {what}{text}")))
         }
