@@ -61,6 +61,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn proc_pidpath(pid: i32, buffer: *mut c_void, size: u32) -> i32;
 }
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
@@ -114,6 +115,16 @@ pub fn windows(all: bool) -> Vec<Win> {
 
 pub fn window(id: u32) -> Option<Win> {
     windows(true).into_iter().find(|w| w.id == id)
+}
+
+/// Whether a process draws views inside the windows of other apps, as the one for file panels does. Its program says so;
+/// a window title or display name would not.
+pub fn view_service(pid: i32) -> bool {
+    let mut path = [0u8; 4096];
+    // SAFETY: the buffer is writable for the length passed, including the terminating zero.
+    let len = unsafe { proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    let path = std::ffi::CStr::from_bytes_until_nul(&path).ok().and_then(|path| path.to_str().ok());
+    len > 0 && path.is_some_and(crate::roles::is_view_service)
 }
 
 pub fn can_record() -> bool {

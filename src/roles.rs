@@ -104,6 +104,11 @@ pub const fn is_line(width: i32, height: i32) -> bool {
     width <= 1 && height > 1 || height <= 1 && width > 1
 }
 
+/// Whether a program is one of those that draw views inside the windows of other apps.
+pub fn is_view_service(path: &str) -> bool {
+    path.contains(".xpc/Contents/MacOS/") || path.contains(".appex/Contents/MacOS/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +142,14 @@ mod tests {
         // Pages hide the box itself behind a switch that they draw.
         assert!(!is_line(1, 1));
         assert!(!is_line(0, 0));
+    }
+
+    #[test]
+    fn file_panels_and_settings_panes_are_view_services_and_apps_are_not() {
+        assert!(is_view_service("/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/com.apple.appkit.xpc.openAndSavePanelService.xpc/Contents/MacOS/com.apple.appkit.xpc.openAndSavePanelService"));
+        assert!(is_view_service("/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings"));
+        assert!(!is_view_service("/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"));
+        assert!(!is_view_service("/Applications/Open and Save Panel Service.app/Contents/MacOS/openAndSavePanelService"));
     }
 
     #[test]

@@ -1540,8 +1540,18 @@ fn live_rect(el: &Ax) -> Done<Rect> {
 /// that can be seen, in the window that holds it. A sheet or popover is a window of its own.
 fn aim(t: &Target, el: &Ax, at: Option<Point>) -> Done<(input::Spot, Vec<Ax>)> {
     let rect = live_rect(el)?;
-    // Another process draws the file panels, and its window for them is the one that hears clicks.
-    let own = t.window().and_then(|main| el.window_id().filter(|id| *id != main)).and_then(screen::window).filter(|w| overlaps(w.rect, rect));
+    // Another process draws file panels and the panes of System Settings, and its window for them is the one that hears
+    // clicks. The app says which window that is; one of any other process is no longer the control's.
+    let own = if let Some(id) = t.window().and_then(|main| el.window_id().filter(|id| *id != main)) {
+        let window = screen::window(id).filter(|w| w.pid == t.pid || el.pid() == Some(w.pid) || screen::view_service(w.pid))
+            .ok_or_else(|| RpcError::new(ErrorCode::StaleCapture, "the control's window changed; nothing was sent"))?;
+        if !overlaps(window.rect, rect) {
+            return Err(out_of_sight());
+        }
+        Some(window)
+    } else {
+        None
+    };
     let mut seen = intersect(own.as_ref().map_or(t.rect, |w| w.rect), rect);
     let mut around: Vec<Ax> = Vec::new();
     let mut next = el.element("AXParent");
