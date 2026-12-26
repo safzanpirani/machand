@@ -65,7 +65,7 @@ pub fn unmet(step: &BatchStep, result: &ResponsePayload) -> Option<RpcError> {
         // Without wait_window an app may well start and show nothing.
         (BatchStep::Launch(launch), ResponsePayload::Launch { hwnd: None, .. }) if launch.wait_window.is_some() => Some(
             RpcError::new(ErrorCode::Timeout, format!("opened {:?}, but no window matching wait_window appeared in time", launch.path))
-                .hint("list the windows, then correct wait_window or give a longer timeout_ms"),
+                .hint("list the windows: an app that runs without one is among them and takes menu commands, such as File > New; else correct wait_window or give a longer timeout_ms"),
         ),
         _ => None,
     }

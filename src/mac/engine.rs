@@ -401,22 +401,7 @@ impl Engine {
         {
             return apps.clone();
         }
-        let asked: Vec<_> = screen::apps(screen::ACCESSORY)
-            .into_iter()
-            .map(|(pid, name)| {
-                std::thread::spawn(move || {
-                    let app = Ax::app(pid);
-                    app.set_timeout(Duration::from_millis(200));
-                    let has = app.element("AXExtrasMenuBar").is_some_and(|bar| {
-                        // A limit counts for one element only.
-                        bar.set_timeout(Duration::from_millis(200));
-                        bar.elements("AXChildren").is_ok_and(|items| !items.is_empty())
-                    });
-                    has.then_some((pid, name))
-                })
-            })
-            .collect();
-        let apps: Vec<_> = asked.into_iter().filter_map(|t| t.join().ok().flatten()).collect();
+        let apps = ask_menu_apps();
         self.menu_apps = Some((Instant::now(), apps.clone()));
         apps
     }
@@ -1213,6 +1198,26 @@ impl Engine {
         }
         Ok(press(&t, &item, "MenuItem", &format!("menu command {what}"))?.1)
     }
+}
+
+/// The apps that have a menu bar item now.
+fn ask_menu_apps() -> Vec<(i32, String)> {
+    let asked: Vec<_> = screen::apps(screen::ACCESSORY)
+        .into_iter()
+        .map(|(pid, name)| {
+            std::thread::spawn(move || {
+                let app = Ax::app(pid);
+                app.set_timeout(Duration::from_millis(200));
+                let has = app.element("AXExtrasMenuBar").is_some_and(|bar| {
+                    // A limit counts for one element only.
+                    bar.set_timeout(Duration::from_millis(200));
+                    bar.elements("AXChildren").is_ok_and(|items| !items.is_empty())
+                });
+                has.then_some((pid, name))
+            })
+        })
+        .collect();
+    asked.into_iter().filter_map(|t| t.join().ok().flatten()).collect()
 }
 
 /// The menu command with these titles, from the menu bar down.
@@ -2256,17 +2261,19 @@ pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep, request_deadline: Insta
         _ => screen::bundle_name(pid).is_some_and(|name| name.to_lowercase() == format!("{}.app", app.to_lowercase())),
     };
     let named = WindowSelector { title: None, process: Some(app.into()) };
-    // Who names a window to wait for gets the app without one only when the time is up.
-    let bare_after = if step.wait_window.is_some() { deadline - start } else { Duration::from_secs(3) };
+    let bare_after = Duration::from_secs(3);
     let wanted = |w: &WindowInfo| match &step.wait_window {
         Some(selector) => selector.matches(w),
         None => !document && named.matches(w) || ours(w.pid as i32),
     };
+    let mut asked = start;
     loop {
-        // The list of menu bar apps is kept for a while, and an app that just started is not in it.
-        if start.elapsed() > Duration::from_secs(3) {
-            let mut engine = engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            engine.menu_apps.take_if(|(at, _)| at.elapsed() > Duration::from_secs(1));
+        // The list of menu bar apps is kept for a while, and an app that just started is not in it. Others go on using
+        // the engine while all are asked.
+        if step.wait_window.is_none() && start.elapsed() > bare_after && asked.elapsed() > Duration::from_secs(1) {
+            let apps = ask_menu_apps();
+            asked = Instant::now();
+            engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner).menu_apps = Some((asked, apps));
         }
         let windows = list();
         // The app may come forward long before its window, or without one.
@@ -2280,7 +2287,8 @@ pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep, request_deadline: Insta
         // A running app may simply show the window it already had.
         // One that starts in the background may open none until it gets a command.
         let old = windows.iter().find(|w| known(w) && w.hwnd & MENU_BAR == 0 && wanted(w));
-        let bare = windows.iter().find(|w| w.hwnd & MENU_BAR != 0 && wanted(w));
+        // Who names a window to wait for is not helped by an app without one.
+        let bare = windows.iter().find(|w| w.hwnd & MENU_BAR != 0 && step.wait_window.is_none() && wanted(w));
         let waited = start.elapsed();
         if let Some(w) = old.filter(|_| waited > Duration::from_millis(1_200)).or(bare.filter(|_| waited >= bare_after)) {
             give_back(w.pid);
