@@ -316,7 +316,12 @@ impl Ax {
             .collect()
     }
 
+    /// Many apps say yes to an action that a control does not have, and do nothing. So its own list decides, if it has one.
     pub fn perform(&self, action: &str) -> Result<(), AxFailure> {
+        let can = self.actions();
+        if !can.is_empty() && !can.iter().any(|a| a == action) {
+            return Err(AxFailure::Unsupported);
+        }
         let name = Cf::string(action);
         check(unsafe { AXUIElementPerformAction(self.0.raw(), name.raw()) })
     }

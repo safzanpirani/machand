@@ -1458,19 +1458,14 @@ fn press(t: &Target, el: &Ax, role: &str, what: &str) -> Done<(&'static str, Str
     let watch = Watch::new(t.pid);
     el.set_timeout(PRESS_WAIT);
     let before = if role == "CheckBox" { box_state(el) } else { None };
-    // Many apps say yes to a press of what cannot be pressed.
-    let push = || {
-        let can = if role == "MenuItem" { Vec::new() } else { el.actions() };
-        if can.is_empty() || can.iter().any(|a| a == "AXPress") { el.perform("AXPress") } else { Err(AxFailure::Unsupported) }
-    };
     let (tier, done, result) = if press_of(role) == Press::Select {
         match select(el) {
             // Rows in web pages and some lists take a press instead.
-            Err(AxFailure::Unsupported) => ("ax_press", "pressed", push()),
+            Err(AxFailure::Unsupported) => ("ax_press", "pressed", el.perform("AXPress")),
             result => ("ax_select", "selected", result),
         }
     } else {
-        ("ax_press", "pressed", push())
+        ("ax_press", "pressed", el.perform("AXPress"))
     };
     match result {
         Ok(()) => {
