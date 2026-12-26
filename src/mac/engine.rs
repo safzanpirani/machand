@@ -27,9 +27,9 @@ const PAGE_WAIT: u64 = 3_000;
 /// More children than this are asked for as a group which of them show. Asking each of thousands takes seconds.
 const LONG: usize = 200;
 /// Browsers that build web accessibility only after `AXEnhancedUserInterface` is set.
-const BROWSERS: [&str; 9] = [
+const BROWSERS: [&str; 12] = [
     "Google Chrome", "Chromium", "Brave Browser", "Microsoft Edge", "Arc", "Vivaldi", "Opera",
-    "Helium", "Google Chrome Canary",
+    "Helium", "Google Chrome Canary", "Google Chrome Beta", "Google Chrome Dev", "Google Chrome for Testing",
 ];
 
 type Done<T> = Result<T, RpcError>;
