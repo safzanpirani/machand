@@ -53,7 +53,7 @@ A name that does not exist gets an error with the names that do: `"code":"not_fo
 - Reading app windows, dialogs and web pages in Chromium and Electron apps as text, also when other windows cover them.
 - Pressing, typing, setting fields and sliders, choosing from lists, scrolling and sending shortcuts to windows in the background.
 - Running menu bar commands by their path, such as File > New, without opening the menu. This also works in an app that has no window open.
-- Reading fields, boxes and sliders back before it reports success. When it cannot tell what happened, it says so.
+- Reading typed text and the values it set in fields, boxes and sliders back before it reports success, where the app tells them. When it cannot tell what happened, it says so.
 - Pictures of a single window as JPEG or PNG, for what has no controls.
 
 ## What it cannot do
@@ -61,7 +61,7 @@ A name that does not exist gets an error with the names that do: `"code":"not_fo
 - Touch ID, password and consent prompts accept only a real person.
 - Clicks and keys for windows in the background use calls that Apple does not document. A new macOS version can break them.
 - A locked Mac stays locked. If only the display sleeps, machand wakes it.
-- `windows` lists the current Space. With `"include_minimized":true` it also names windows on other Spaces, but they can be read only after their app has come to the front.
+- `windows` lists the current Space. With `"include_minimized":true` it also names minimized windows and those on other Spaces. The latter can be read only after their app has come to the front.
 - It takes pictures of windows, not of the whole screen.
 - Open and save panels belong to another process. Their fields and buttons work, but keys such as Escape do not reach them.
 - Menu bar items that macOS hides behind its overflow button are not readable.
@@ -76,7 +76,7 @@ sh machand/install.sh machand/machand
 ~/.local/bin/machand permissions --request
 ```
 
-macOS then asks for two permissions. Turn on MacHand under System Settings > Privacy & Security, in Accessibility and in Screen & System Audio Recording. Without the second one everything except pictures works.
+macOS then asks for two permissions. Turn on MacHand under System Settings > Privacy & Security, in Accessibility and in Screen & System Audio Recording. Without the second one there are no pictures, and `windows` cannot name minimized windows or those on other Spaces.
 
 `install.sh` puts `MacHand.app` into `~/Applications`, starts it at login and links the command to `~/.local/bin/machand`. If your shell does not find `machand`, add `~/.local/bin` to your PATH. The script signs the app with a certificate that it makes on your Mac, so an update keeps the permissions. To update, run the first two lines again. If the new version does not start, the script puts the old one back.
 
@@ -155,7 +155,7 @@ Faults in security are reported as described in [SECURITY.md](SECURITY.md).
 5. A step finds its control by number or name. If a name is not in the last reading, the whole window is read once more.
 6. A press uses the accessibility action of the control, or a click event sent to that window if there is none.
 7. Text goes in through the field's value where the app allows it, otherwise as key events sent to that app.
-8. A field, box or slider is read again before the step counts as done. After a click or a shortcut machand only reports a window that opened.
+8. Typed text and a value that was set are read again before the step counts as done, where the app tells them. After a press, a click or a shortcut the receipt names a window that opened.
 9. After each step the daemon looks which app is in front and gives the front back if needed.
 10. Pictures come from ScreenCaptureKit, which can take a covered window.
 
