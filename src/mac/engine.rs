@@ -1583,7 +1583,27 @@ fn cover(t: &Target, el: &Ax, around: &[Ax], spot: input::Spot) -> Option<String
 }
 
 fn click_on(t: &Target, el: &Ax, at: Option<Point>, button: MouseButton, count: u8) -> Done<(&'static str, String)> {
-    let (spot, around) = aim(t, el, at)?;
+    let (mut spot, mut around) = aim(t, el, at)?;
+    // The middle of a link that goes over two lines can lie between or beside its words. Its last line starts at the left.
+    if at.is_none() && el.text("AXRole").as_deref() == Some("AXLink")
+        && let Ok(r) = live_rect(el)
+        && r.height > 28
+    {
+        let (x, y) = (r.width.min(16) / 2, 8);
+        let places = [spot.screen, CGPoint { x: f64::from(r.x + x), y: f64::from(r.bottom() - y) }, CGPoint { x: f64::from(r.right() - x), y: f64::from(r.y + y) }];
+        for place in places {
+            let hit = || t.app.at(place.x, place.y);
+            // The first answer of a browser is by the outline of the link, the next one by its lines.
+            hit();
+            std::thread::sleep(Duration::from_millis(60));
+            if std::iter::successors(hit(), |e| e.element("AXParent")).take(8).any(|e| e == *el)
+                && let Ok(found) = aim(t, el, Some(Point::new(place.x as i32, place.y as i32)))
+            {
+                (spot, around) = found;
+                break;
+            }
+        }
+    }
     let mut over = None;
     // A browser answers at once from what it knew before, and correctly a moment later.
     if !wait_for(150, || {
