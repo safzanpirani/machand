@@ -773,6 +773,8 @@ impl Engine {
         }
         let window = screen::window(u32::try_from(hwnd).ok()?)?.rect;
         let (epoch, index) = match target {
+            // The act itself refuses a point of an older image.
+            ElementTarget::Point { expect_frame: Some(frame), .. } if *frame != window => return None,
             ElementTarget::Point { x, y, .. } => return Some(Rect::new(window.x.checked_add(*x)?, window.y.checked_add(*y)?, 0, 0)).filter(|r| window.contains(r.center())),
             ElementTarget::Focused => return matches!(kind, ActionKind::Scroll { .. }).then_some(window),
             ElementTarget::Token { token, .. } => SnapshotToken::parse(token).map(|t| (t.epoch, t.index))?,
