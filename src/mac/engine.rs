@@ -3,6 +3,7 @@
 use super::ax::{Ax, AxFailure, CGPoint, Fields, Watcher};
 use super::cf::Cf;
 use super::{input, screen};
+use crate::ending::{End, one_meant};
 use crate::{front, keys};
 use crate::roles::{self, Press, common_role, opens_menu, press_of};
 use std::cell::RefCell;
@@ -413,8 +414,8 @@ impl Engine {
         apps
     }
 
-    /// The window a request names, and the other windows its selector also matched.
-    pub fn resolve(&mut self, hwnd: u64, window: Option<&WindowSelector>) -> Done<(u64, Vec<WindowMatch>)> {
+    /// The window a request names, and the other windows its selector also matched. `ends` tells what its acts end.
+    pub fn resolve(&mut self, hwnd: u64, window: Option<&WindowSelector>, ends: &[End]) -> Done<(u64, Vec<WindowMatch>)> {
         if hwnd != 0 {
             return Ok((hwnd, Vec::new()));
         }
@@ -422,7 +423,8 @@ impl Engine {
             return Err(RpcError::new(ErrorCode::InvalidRequest, "the request names no window: pass hwnd or window")
                 .hint(r#"add "window": {"title": "..."} or {"process": "App Name"}"#));
         };
-        let windows = self.windows(true);
+        let mut windows = self.windows(true);
+        one_meant(&mut windows, selector, ends)?;
         let (pick, others) = resolve_window(&windows, selector)?;
         Ok((pick.hwnd, others))
     }

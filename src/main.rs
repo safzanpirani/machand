@@ -1,5 +1,7 @@
 //! `machand`: a Mac computer-use daemon and its command line client.
 
+#[cfg(any(target_os = "macos", test))]
+mod ending;
 mod front;
 #[cfg(any(target_os = "macos", test))]
 mod hands;
