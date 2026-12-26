@@ -96,7 +96,7 @@ From a shell:
 
 ```sh
 machand call --op '{"method":"windows"}'
-machand call --op '{"method":"batch","steps":[{"step":"launch","path":"Calculator"},{"step":"observe"}]}'
+machand call --op '{"method":"batch","steps":[{"step":"launch","path":"Calculator"},{"step":"observe","window":{"process":"Calculator"}}]}'
 machand call --op '{"method":"observe","window":{"process":"Calculator"}}' | jq -r .result.compact_text
 machand call --op '{"method":"menu","window":{"process":"Calculator"},"path":["View","Basic"]}'
 machand call --op '{"method":"capture","window":{"process":"Calculator"}}' --out-body window.jpg
