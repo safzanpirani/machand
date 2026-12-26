@@ -564,7 +564,8 @@ impl Engine {
         Ok((nodes, elements, truncated))
     }
 
-    pub fn observe(&mut self, req: &ObserveRequest) -> Done<ResponsePayload> {
+    /// Internal reads need the ledger, not a second copy of every node and its printable listing.
+    fn refresh(&mut self, req: &ObserveRequest) -> Done<(Target, WindowSnapshot, Option<WindowSnapshot>)> {
         let t = self.target(req.hwnd)?;
         let scope = ObserveScope {
             max_nodes: req.max_nodes.clamp(1, 5_000),
@@ -590,8 +591,13 @@ impl Engine {
                 }
             }
         }
-        let (total_nodes, truncated) = (walked.0.len(), walked.2);
         let (snap, prev) = self.keep(&t, scope, walked);
+        Ok((t, snap, prev))
+    }
+
+    pub fn observe(&mut self, req: &ObserveRequest) -> Done<ResponsePayload> {
+        let (t, snap, prev) = self.refresh(req)?;
+        let (total_nodes, truncated) = (snap.nodes.len(), snap.truncated);
         let payload = |diff: Option<TreeDiff>, nodes: Vec<AnnotatedNode>, compact_text: String| {
             ResponsePayload::Observe {
                 hwnd: req.hwnd,
@@ -655,7 +661,9 @@ impl Engine {
         // A long table can fill the first reading before it comes to the rows that show now.
         let mut include_offscreen = true;
         loop {
-            self.observe(&ObserveRequest { include_offscreen, ..whole(req.hwnd) })?;
+            let (t, _, _) = self.refresh(&ObserveRequest { include_offscreen, ..whole(req.hwnd) })?;
+            // A page does not say what shows, so the second reading would be the first one again.
+            let web = self.enable_web(&t);
             let snap = self.ledger.latest(req.hwnd).expect("just published");
             let matches: Vec<UiNode> = snap
                 .nodes
@@ -673,7 +681,7 @@ impl Engine {
                 .collect();
             // The second reading leaves out what does not show.
             let partial = snap.truncated || !include_offscreen;
-            if matches.is_empty() && partial && include_offscreen {
+            if matches.is_empty() && partial && include_offscreen && !web {
                 include_offscreen = false;
                 continue;
             }
@@ -2295,7 +2303,7 @@ fn holds_text(engine: &mut Engine, hwnd: u64, text: &str, gone: bool) -> Done<bo
     };
     // The first look at a window waits for its page, and a large one is not read twice for it.
     if engine.ledger.latest(hwnd).is_none() {
-        engine.observe(&whole(hwnd))?;
+        engine.refresh(&whole(hwnd))?;
         let snap = engine.ledger.latest(hwnd).expect("just published");
         return look(&snap.nodes, snap.truncated);
     }
