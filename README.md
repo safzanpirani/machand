@@ -78,7 +78,7 @@ sh machand/install.sh machand/machand
 
 macOS then asks for two permissions. Turn on MacHand under System Settings > Privacy & Security, in Accessibility and in Screen & System Audio Recording. Without the second one everything except pictures works.
 
-`install.sh` puts `MacHand.app` into `~/Applications`, starts it at login and links the command to `~/.local/bin/machand`. If your shell does not find `machand`, add `~/.local/bin` to your PATH. The script signs the app with a certificate that it makes on your Mac, so an update keeps the permissions. To update, run the first two lines again.
+`install.sh` puts `MacHand.app` into `~/Applications`, starts it at login and links the command to `~/.local/bin/machand`. If your shell does not find `machand`, add `~/.local/bin` to your PATH. The script signs the app with a certificate that it makes on your Mac, so an update keeps the permissions. To update, run the first two lines again. If the new version does not start, the script puts the old one back.
 
 To remove it:
 
