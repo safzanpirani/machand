@@ -1473,7 +1473,7 @@ fn press(t: &Target, el: &Ax, role: &str, what: &str) -> Done<(&'static str, Str
             let wait = if opens_menu(role) && !what.starts_with("menu command") { 250 } else { 120 };
             let mut text = watch.report(Duration::from_millis(wait));
             // Some boxes take the press and stay as they are. Others ask first, and may open their question late.
-            if before.is_some() && !text.contains("; opened") && !wait_for(400, || box_state(el) != before) {
+            if before.is_some() && !text.contains("; opened") && !wait_for(1_000, || box_state(el) != before) {
                 text += &watch.opened().map_or(SAME.to_string(), |o| format!("; {o}"));
             }
             Ok((tier, format!("{done} {what}{text}")))
