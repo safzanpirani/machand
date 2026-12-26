@@ -137,29 +137,47 @@ fn multi(mut request: Value, deadline: Instant) -> Done<Vec<Value>> {
     if ops.iter().any(|op| matches!(op["method"].as_str(), None | Some("multi" | "capture"))) {
         return Err(bad("takes no capture and no multi"));
     }
-    let watched = ops.iter().find(|op| op["method"] == "settle").and_then(|op| op["hwnd"].as_u64());
-    // Watching starts before the first step, so that no reaction is missed.
-    let app = if let Some(hwnd) = watched {
+    let settles = |ops: &[Value]| ops.iter().any(|op| op["method"] == "settle");
+    if ops.iter().any(|op| op["method"] == "settle" && !op["hwnd"].is_u64()) {
+        return Err(bad(r#"needs "hwnd": N in every settle, the number that windows or observe gave"#));
+    }
+    // Watching starts before the first step, so that no reaction is missed. An app is watched once, for all its windows.
+    let mut apps: Vec<(Ax, [Cell<u64>; 2])> = Vec::new();
+    let mut watched = vec![None; ops.len()];
+    if settles(ops) {
         ready(deadline)?;
-        locked_engine(deadline)?.app(hwnd).ok()
-    } else {
-        None
-    };
-    let (events, caret) = (Cell::new(0), Cell::new(0));
-    let watcher = app.as_ref().and_then(|app| Watcher::new(app, &events, &caret));
-    leave_opened(watched.is_some());
-    let replies = crate::multi::collect(ops.iter().map(|op| {
+        let engine = locked_engine(deadline)?;
+        for (op, watched) in ops.iter().zip(&mut watched).filter(|(op, _)| op["method"] == "settle") {
+            in_time(deadline)?;
+            let Some(app) = op["hwnd"].as_u64().and_then(|hwnd| engine.app(hwnd).ok()) else { continue };
+            *watched = apps.iter().position(|(known, _)| *known == app).or_else(|| {
+                apps.push((app, Default::default()));
+                Some(apps.len() - 1)
+            });
+        }
+    }
+    let watchers: Vec<_> = apps.iter().map(|(app, [events, caret])| Watcher::new(app, events, caret)).collect();
+    let nothing = Default::default();
+    leave_opened(settles(ops));
+    let replies = crate::multi::collect(ops.iter().enumerate().map(|(i, op)| {
         let start = Instant::now();
+        // What an earlier request asked for is no leave for this one to take the front.
+        front_step(false);
         if let Err(e) = in_time(deadline) {
             return json!({"ok": false, "error": e});
         }
         if op["method"] == "settle" {
             let ms = |name: &str, default: u64| Duration::from_millis(op[name].as_u64().unwrap_or(default).min(60_000));
             let limit = ms("timeout_ms", 1_200).min(deadline.saturating_duration_since(start));
-            let result = settle(watcher.as_ref(), [&events, &caret], ms("first_ms", 800), ms("quiet_ms", 120), limit);
-            leave_opened(false);
+            let (watcher, [events, caret]) = watched[i].map_or((None, &nothing), |app: usize| (watchers[app].as_ref(), &apps[app].1));
+            let result = settle(watcher, [events, caret], ms("first_ms", 800), ms("quiet_ms", 120), limit);
+            leave_opened(settles(&ops[i + 1..]));
             json!({"ok": true, "result": result})
         } else {
+            // The settles just before this request have told of these events. The next one must not take them for its own.
+            for settled in (0..i).rev().take_while(|&s| ops[s]["method"] == "settle").filter_map(|s| watched[s]) {
+                apps[settled].1.iter().for_each(|count| count.set(0));
+            }
             let mut single = request.clone();
             single["op"] = op.clone();
             one(single, start, deadline).0

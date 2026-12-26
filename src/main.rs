@@ -40,7 +40,8 @@ capture. Four more: {\"method\":\"menu\",\"window\":{\"process\":\"TextEdit\"},\
 {\"method\":\"raise\",\"window\":{\"title\":\"Notes\"}}, which puts a window right behind the app in front,
 {\"method\":\"permissions\"} and {\"method\":\"multi\",\"requests\":[...]}: up to 16 requests in one, in order, until one
 fails. In a multi, {\"method\":\"settle\",\"hwnd\":N,\"first_ms\":800,\"quiet_ms\":120,\"timeout_ms\":1200} waits for the
-first reaction to the requests before it and then for quiet; wake_reason is quiet, no_reaction or limit.
+first reaction to the requests before it and then for quiet; wake_reason is quiet, no_reaction, limit or
+not_watched, when the app of that window gave no answer: look at the window instead.
 Window numbers are macOS window numbers; all positions are in points.
 
 Exit codes: 0 ok, 1 the request failed, 2 usage, 5 nothing was sent (the daemon is not running)

@@ -179,7 +179,7 @@ pub fn settle(watcher: Option<&Watcher>, [events, caret]: [&std::cell::Cell<u64>
             reacted.get_or_insert(now - start);
         }
         if reacted.is_none() && now - start >= first {
-            break "no_reaction";
+            break if watcher.is_some() { "no_reaction" } else { "not_watched" };
         }
         if reacted.is_some() && now - since >= quiet {
             break "quiet";
@@ -196,7 +196,7 @@ pub fn settle(watcher: Option<&Watcher>, [events, caret]: [&std::cell::Cell<u64>
     let opened = LATER.with_borrow_mut(|l| l.as_mut().and_then(Option::take)).and_then(|w| w.opened());
     front_look();
     serde_json::json!({
-        "kind": "settle", "satisfied": reason != "limit", "wake_reason": reason, "events_seen": events.get(),
+        "kind": "settle", "satisfied": matches!(reason, "quiet" | "no_reaction"), "wake_reason": reason, "events_seen": events.get(),
         "only_caret": events.get() == 0 && caret.get() > 0, "first_event_ms": reacted.map(|t| t.as_millis() as u64), "opened": opened,
     })
 }
