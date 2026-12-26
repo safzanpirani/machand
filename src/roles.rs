@@ -1,5 +1,7 @@
 //! Accessibility roles as the names agents already know from Windows, and what each control does.
 
+use winhand_proto::tree::norm_role;
+
 /// What one press does to a control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Press {
@@ -84,9 +86,22 @@ pub fn protect_field(role: &str, class: &mut Option<String>, value: &mut Option<
     }
 }
 
+/// Whether a listed control is the one that the client expects behind its token.
+pub fn is_expected(role: &str, name: &str, want_role: Option<&str>, want_name: Option<&str>) -> bool {
+    want_role.is_none_or(|r| norm_role(r) == norm_role(role)) && want_name.is_none_or(|n| n == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_that_stands_for_another_control_is_not_the_expected_one() {
+        assert!(is_expected("PopUpButton", "Size", None, None));
+        assert!(is_expected("PopUpButton", "Size", Some("pop_up_button"), Some("Size")));
+        assert!(!is_expected("Button", "Delete", None, Some("Cancel")));
+        assert!(!is_expected("Button", "Delete", Some("CheckBox"), Some("Delete")));
+    }
 
     #[test]
     fn roles_use_the_windows_names_and_unknown_ones_survive() {

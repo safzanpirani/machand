@@ -708,7 +708,7 @@ impl Engine {
 
     fn locate(&mut self, hwnd: u64, target: &ElementTarget) -> Done<(Ax, UiNode)> {
         match target {
-            ElementTarget::Token { token, .. } => {
+            ElementTarget::Token { token, expect_role, expect_name } => {
                 let parsed = SnapshotToken::parse(token).ok_or_else(|| {
                     RpcError::new(ErrorCode::InvalidRequest, format!("invalid element token: {token}"))
                 })?;
@@ -717,6 +717,14 @@ impl Engine {
                         .retryable(true)
                         .hint("observe the window again")
                 })?;
+                if !roles::is_expected(&node.role, &node.name, expect_role.as_deref(), expect_name.as_deref()) {
+                    return Err(RpcError::new(
+                        ErrorCode::StaleToken,
+                        format!("element token {token} is {} {:?}, not the expected control; nothing was done", node.role, node.name),
+                    )
+                    .retryable(true)
+                    .hint("observe the window again"));
+                }
                 Ok((self.live(hwnd, parsed.epoch, &node)?, node))
             }
             ElementTarget::Locator { .. } => {
