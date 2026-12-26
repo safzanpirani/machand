@@ -1496,9 +1496,22 @@ fn press(t: &Target, el: &Ax, role: &str, what: &str) -> Done<(&'static str, Str
     }
 }
 
+fn out_of_sight() -> RpcError {
+    RpcError::new(ErrorCode::OutOfBounds, "the control is scrolled out of sight; nothing was sent")
+        .hint("use scroll_into_view on it, or scroll the list around it, then try again")
+}
+
+/// Chrome shows a control outside the part of the page that can be seen as a line at the edge, one point thin or less.
+fn is_line(r: Rect) -> bool {
+    r.width <= 1 && r.height > 1 || r.height <= 1 && r.width > 1
+}
+
 fn live_rect(el: &Ax) -> Done<Rect> {
-    el.rect().filter(|r| !r.is_empty())
-        .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "the control has no current position"))
+    match el.rect() {
+        Some(r) if is_line(r) && in_page(el) => Err(out_of_sight()),
+        Some(r) if !r.is_empty() => Ok(r),
+        _ => Err(RpcError::new(ErrorCode::NotFound, "the control has no current position")),
+    }
 }
 
 /// Where a click or scroll on a control goes, and the elements around the control: `at`, or else the middle of the part
@@ -1525,8 +1538,7 @@ fn aim(t: &Target, el: &Ax, at: Option<Point>) -> Done<(input::Spot, Vec<Ax>)> {
     }
     let at = at.unwrap_or_else(|| seen.center());
     if !seen.contains(at) {
-        return Err(RpcError::new(ErrorCode::OutOfBounds, "the control is scrolled out of sight; nothing was sent")
-            .hint("use scroll_into_view on it, or scroll the list around it, then try again"));
+        return Err(out_of_sight());
     }
     let spot = match own {
         Some(w) => input::Spot {
