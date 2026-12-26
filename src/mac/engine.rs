@@ -2189,20 +2189,26 @@ pub fn wait_change(engine: &Mutex<Engine>, req: &WaitChangeRequest) -> Done<Resp
 }
 
 fn holds_text(engine: &mut Engine, hwnd: u64, text: &str, gone: bool) -> Done<bool> {
-    // The first look at a window waits for its page.
+    let want = text.to_lowercase();
+    let look = |nodes: &[UiNode], truncated: bool| {
+        let found = nodes.iter().any(|n| {
+            n.name.to_lowercase().contains(&want) || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&want))
+        });
+        if gone && !found && truncated {
+            return fail(ErrorCode::Unsupported, "the listing was incomplete; cannot confirm that text is absent");
+        }
+        Ok(found)
+    };
+    // The first look at a window waits for its page, and a large one is not read twice for it.
     if engine.ledger.latest(hwnd).is_none() {
         engine.observe(&whole(hwnd))?;
+        let snap = engine.ledger.latest(hwnd).expect("just published");
+        return look(&snap.nodes, snap.truncated);
     }
     let t = engine.target(hwnd)?;
     let scope = ObserveScope { max_nodes: 5_000, max_depth: 64, include_offscreen: true, traverse_document: true };
     let walked = engine.walk(&t, scope)?;
-    let want = text.to_lowercase();
-    let found = walked.0.iter().any(|n| {
-        n.name.to_lowercase().contains(&want) || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&want))
-    });
-    if gone && !found && walked.2 {
-        return fail(ErrorCode::Unsupported, "the listing was incomplete; cannot confirm that text is absent");
-    }
+    let found = look(&walked.0, walked.2)?;
     // Only the look that ends the wait is kept, for the labels of the next step. A listing for each look would soon push
     // out those whose tokens agents still hold, of other windows too.
     if found != gone {
