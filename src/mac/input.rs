@@ -200,6 +200,9 @@ impl Spot {
     fn address(&self, event: &Cf, (set, at): (SetField, SetWindowLocation)) {
         let window = i64::from(self.window);
         unsafe {
+            // A new event carries the modifiers the person holds down right now, for example a Shift that would extend
+            // a selection.
+            CGEventSetFlags(event.raw(), 0);
             at(event.raw(), self.inside);
             // Target process, the event's window, and the window under the pointer (seen, handling).
             for (field, value) in [(40, i64::from(self.pid)), (51, window), (91, window), (92, window)] {
