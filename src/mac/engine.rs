@@ -538,7 +538,12 @@ impl Engine {
             }
             let is_document = fields.role == "AXWebArea";
             let is_list = matches!(fields.role.as_str(), "AXList" | "AXGrid");
-            let clip = if matches!(fields.role.as_str(), "AXScrollArea" | "AXWebArea") && !rect.is_empty() {
+            let clip = if rect.is_empty() {
+                clip
+            } else if matches!(fields.role.as_str(), "AXSheet" | "AXDrawer" | "AXPopover") {
+                // A window of its own, often wider than the one it hangs on.
+                rect
+            } else if matches!(fields.role.as_str(), "AXScrollArea" | "AXWebArea") {
                 intersect(clip, rect)
             } else {
                 clip
