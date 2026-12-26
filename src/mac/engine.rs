@@ -585,14 +585,8 @@ impl Engine {
                 }
             }
         }
-        let (nodes, elements, truncated) = walked;
-        let total_nodes = nodes.len();
-        let (snap, prev) =
-            self.ledger.publish(req.hwnd, t.pid as u32, t.title.clone(), truncated, scope, nodes);
-        self.elements.push_back((req.hwnd, snap.epoch, elements));
-        while self.elements.len() > 24 {
-            self.elements.pop_front();
-        }
+        let (total_nodes, truncated) = (walked.0.len(), walked.2);
+        let (snap, prev) = self.keep(&t, scope, walked);
         let payload = |diff: Option<TreeDiff>, nodes: Vec<AnnotatedNode>, compact_text: String| {
             ResponsePayload::Observe {
                 hwnd: req.hwnd,
@@ -637,6 +631,17 @@ impl Engine {
         };
         let text = render_compact_nodes(&listed);
         Ok(payload(None, listed, text))
+    }
+
+    /// Keep a listing, so that its tokens and labels can be acted on. It pushes out older ones.
+    fn keep(&mut self, t: &Target, scope: ObserveScope, walked: (Vec<UiNode>, Vec<Listed>, bool)) -> (WindowSnapshot, Option<WindowSnapshot>) {
+        let (nodes, elements, truncated) = walked;
+        let (snap, prev) = self.ledger.publish(t.hwnd, t.pid as u32, t.title.clone(), truncated, scope, nodes);
+        self.elements.push_back((t.hwnd, snap.epoch, elements));
+        while self.elements.len() > 24 {
+            self.elements.pop_front();
+        }
+        (snap, prev)
     }
 
     pub fn find(&mut self, req: &FindRequest) -> Done<ResponsePayload> {
@@ -1885,15 +1890,25 @@ pub fn wait_change(engine: &Mutex<Engine>, req: &WaitChangeRequest) -> Done<Resp
     }
 }
 
-fn holds_text(engine: &mut Engine, hwnd: u64, text: &str, require_complete: bool) -> Done<bool> {
-    engine.observe(&whole(hwnd))?;
+fn holds_text(engine: &mut Engine, hwnd: u64, text: &str, gone: bool) -> Done<bool> {
+    // The first look at a window waits for its page.
+    if engine.ledger.latest(hwnd).is_none() {
+        engine.observe(&whole(hwnd))?;
+    }
+    let t = engine.target(hwnd)?;
+    let scope = ObserveScope { max_nodes: 5_000, max_depth: 64, include_offscreen: true, traverse_document: true };
+    let walked = engine.walk(&t, scope)?;
     let want = text.to_lowercase();
-    let snap = engine.ledger.latest(hwnd).expect("just published");
-    let found = snap.nodes.iter().any(|n| {
+    let found = walked.0.iter().any(|n| {
         n.name.to_lowercase().contains(&want) || n.value.as_deref().is_some_and(|v| v.to_lowercase().contains(&want))
     });
-    if require_complete && !found && snap.truncated {
+    if gone && !found && walked.2 {
         return fail(ErrorCode::Unsupported, "the listing was incomplete; cannot confirm that text is absent");
+    }
+    // Only the look that ends the wait is kept, for the labels of the next step. A listing for each look would soon push
+    // out those whose tokens agents still hold, of other windows too.
+    if found != gone {
+        engine.keep(&t, scope, walked);
     }
     Ok(found)
 }
