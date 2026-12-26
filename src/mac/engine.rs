@@ -2015,9 +2015,6 @@ fn menu_command(app: &Ax, chord: keys::Chord) -> Option<Ax> {
 
 fn window_state(t: &Target, state: WindowStateOp) -> Done<(&'static str, String)> {
     let refuse = |e: AxFailure| RpcError::new(ErrorCode::Unsupported, format!("the window does not allow this: {e}"));
-    let button = |name: &str| {
-        t.root.element(name).ok_or(AxFailure::Unsupported).and_then(|b| b.perform("AXPress")).map_err(refuse)
-    };
     match state {
         WindowStateOp::Focus => {
             let _ = t.root.set("AXMinimized", &Cf::bool(false));
@@ -2032,11 +2029,7 @@ fn window_state(t: &Target, state: WindowStateOp) -> Done<(&'static str, String)
         WindowStateOp::Restore => t.root.set("AXMinimized", &Cf::bool(false)).map_err(refuse)?,
         // The green button would switch to full screen, on a Space of its own, and the next press back again.
         WindowStateOp::Maximize => return maximize(t),
-        // An app that ends with its last window can be gone before it answers.
-        WindowStateOp::Close => match button("AXCloseButton") {
-            Err(_) if u32::try_from(t.hwnd).is_ok_and(|id| wait_for(1_000, || screen::window(id).is_none())) => {}
-            done => done?,
-        },
+        WindowStateOp::Close => close(t)?,
     }
     Ok(("window_state", format!("window {state:?}")))
 }
@@ -2068,6 +2061,35 @@ fn maximize(t: &Target) -> Done<(&'static str, String)> {
         return Err(cannot("it kept its size".into()));
     }
     Ok(("window_state", format!("window now at ({}, {}) {}x{}", now.x, now.y, now.width, now.height)))
+}
+
+/// Press the close button, and look whether the window went.
+fn close(t: &Target) -> Done<()> {
+    let on_screen = || t.window().and_then(screen::window).map(|w| w.on_screen);
+    let shown = on_screen() == Some(true);
+    // Some apps keep a closed window as a hidden one. A minimized window is hidden too, but its app still lists it.
+    let unlisted = || t.app.elements("AXWindows").is_ok_and(|all| all.iter().all(|w| w.window_id() != t.window()));
+    let gone = || on_screen().is_none_or(|now| !now && (shown || unlisted()));
+    let watch = Watch::new(t.pid);
+    let button = t.root.element("AXCloseButton").ok_or(AxFailure::Unsupported);
+    // An app that ends with its last window can be gone before it answers, and one that asks first may
+    // answer only after its question. So the window tells what happened, not the answer.
+    if let Err(e @ AxFailure::Unsupported) = button.and_then(|b| b.perform("AXPress")) {
+        return Err(RpcError::new(ErrorCode::Unsupported, format!("the window does not allow this: {e}")));
+    }
+    let mut opened = None;
+    wait_for(1_000, || gone() || {
+        opened = watch.opened();
+        opened.is_some()
+    });
+    // What opened may also be a window that takes the place of the closed one.
+    if wait_for(if opened.is_some() { 400 } else { 0 }, gone) {
+        return Ok(());
+    }
+    let opened = opened.map_or(String::new(), |o| format!("; it {o}"));
+    Err(RpcError::new(ErrorCode::Timeout, format!("the close button was pressed, but the window is still open{opened}"))
+        .retryable(false)
+        .hint("the app may be asking whether to save: observe the window and answer it"))
 }
 
 // ── requests that wait without holding the engine ───────────────────────────────────────────
