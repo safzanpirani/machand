@@ -329,38 +329,45 @@ fn layout() -> HashMap<char, Chord> {
 }
 
 /// Type text into whatever holds the keyboard inside the app. With `soft_breaks` a new line is
-/// Shift+Return, because Return alone sends the message in most web editors.
-pub fn type_text(pid: impl Fn() -> Result<i32, String>, text: &str, soft_breaks: bool, typing: Typing) -> Result<(), String> {
+/// Shift+Return, because Return alone sends the message in most web editors. `pid` hears whether the key before was a
+/// Tab, which may have given the keyboard to the next field.
+pub fn type_text(pid: impl Fn(bool) -> Result<i32, String>, text: &str, soft_breaks: bool, typing: Typing) -> Result<(), String> {
+    const RETURN: u16 = 36;
+    const TAB: u16 = 48;
     if typing == Typing::Keys {
         let layout = layout();
+        let mut tabbed = false;
         for stroke in keys::strokes(text, soft_breaks, |c| layout.get(&c).copied()) {
             let mut units = [0; 2];
             let len = stroke.text.map(|c| c.encode_utf16(&mut units).len());
-            key(pid()?, stroke.key, stroke.flags, len.map(|n| &units[..n]))?;
+            key(pid(tabbed)?, stroke.key, stroke.flags, len.map(|n| &units[..n]))?;
+            tabbed = stroke.key == TAB;
         }
         return Ok(());
     }
-    const RETURN: u16 = 36;
-    const TAB: u16 = 48;
     for (n, line) in text.replace("\r\n", "\n").split('\n').enumerate() {
+        let mut tabbed = false;
         if n > 0 {
-            key(pid()?, RETURN, if soft_breaks { keys::SHIFT } else { 0 }, None)?;
+            key(pid(false)?, RETURN, if soft_breaks { keys::SHIFT } else { 0 }, None)?;
         }
         for (m, part) in line.split('\t').enumerate() {
             if m > 0 {
-                key(pid()?, TAB, 0, None)?;
+                key(pid(tabbed)?, TAB, 0, None)?;
+                tabbed = true;
             }
             // One event carries at most 20 UTF-16 units; never split a character between two.
             let mut chunk: Vec<u16> = Vec::new();
             for c in part.chars() {
                 if chunk.len() + c.len_utf16() > 20 {
-                    key(pid()?, 0, 0, Some(&chunk))?;
+                    key(pid(tabbed)?, 0, 0, Some(&chunk))?;
+                    tabbed = false;
                     chunk.clear();
                 }
                 chunk.extend_from_slice(c.encode_utf16(&mut [0; 2]));
             }
             if !chunk.is_empty() {
-                key(pid()?, 0, 0, Some(&chunk))?;
+                key(pid(tabbed)?, 0, 0, Some(&chunk))?;
+                tabbed = false;
             }
         }
     }

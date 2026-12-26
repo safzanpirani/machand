@@ -1715,8 +1715,18 @@ fn type_into(t: &Target, el: &Ax, text: &str) -> Done<&'static str> {
     }
     // Only a text field shows what was typed.
     let shows = !secret && el.text("AXRole").as_deref().is_some_and(keys::is_text_field);
-    input::type_text(|| typing_pid(t, el), text, page_editor, typing).map_err(typing_error)?;
-    let Some(old) = before.filter(|_| shows) else { return Ok("posted_keys") };
+    let (here, stays) = (std::cell::RefCell::new(el.clone()), std::cell::Cell::new(false));
+    let pid = |tabbed: bool| {
+        if tabbed && !stays.get() {
+            stays.set(!follow_tab(t, &here));
+        }
+        typing_pid(t, &here.borrow())
+    };
+    input::type_text(pid, text, page_editor, typing).map_err(typing_error)?;
+    // What came after a Tab went to the next fields.
+    let moved = text.contains('\t') && el.flag("AXFocused") != Some(true);
+    let text = if moved { text.split('\t').next().unwrap_or_default() } else { text };
+    let Some(old) = before.filter(|_| shows && !(moved && text.trim().is_empty())) else { return Ok("posted_keys") };
     // As long as the field changes, its app is still taking in the keys.
     let (mut now, mut cut) = (old.clone(), None);
     while wait_for(600, || match el.text("AXValue") {
@@ -1804,7 +1814,7 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
                 let backspace = keys::Chord { flags: 0, key: 51 };
                 typing_pid(t, el).and_then(|pid| input::press_keys(pid, backspace)).map_err(typing_error)?;
             } else {
-                input::type_text(|| typing_pid(t, el), value, page_editor, typing_for(el)).map_err(typing_error)?;
+                input::type_text(|_| typing_pid(t, el), value, page_editor, typing_for(el)).map_err(typing_error)?;
             }
             // An editor may keep an empty line.
             if wait_for(600, || el.text("AXValue").is_some_and(|v| v == value || value.is_empty() && v.trim().is_empty())) {
@@ -2028,6 +2038,19 @@ fn typing_pid(t: &Target, el: &Ax) -> Result<i32, String> {
         return Err("the request ran out of time; some of the text may already have arrived".into());
     }
     keyboard_pid(t, Some(el)).map_err(|_| "keyboard focus changed; some of the text may already have arrived".into())
+}
+
+/// The next field, when a Tab has given it the keyboard. Keys that press a button or tick a box are no text.
+fn follow_tab(t: &Target, here: &std::cell::RefCell<Ax>) -> bool {
+    let mut next = None;
+    wait_for(150, || {
+        next = t.app.element("AXFocusedUIElement").filter(|e| *e != *here.borrow());
+        next.is_some()
+    });
+    let takes = |role: &str| keys::is_text_field(role) || matches!(role, "AXPopUpButton" | "AXIncrementor" | "AXDateField" | "AXDateTimeArea");
+    let Some(next) = next.filter(|e| e.text("AXRole").as_deref().is_some_and(takes)) else { return false };
+    *here.borrow_mut() = next;
+    true
 }
 
 fn typing_error(e: String) -> RpcError {
