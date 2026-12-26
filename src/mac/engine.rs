@@ -680,8 +680,8 @@ impl Engine {
 
     // ── finding the control an act names ────────────────────────────────────────────────────
 
-    /// The live element of a listed node, unless it now shows another control.
-    fn live(&self, hwnd: u64, epoch: u32, node: &UiNode) -> Done<Ax> {
+    /// The live element of a listed node, unless it now shows another control. `fresh`: the listing was read for this act.
+    fn live(&self, hwnd: u64, epoch: u32, node: &UiNode, fresh: bool) -> Done<Ax> {
         let stale = || {
             RpcError::new(ErrorCode::StaleToken, "that control changed or is gone; nothing was done")
                 .retryable(true)
@@ -707,8 +707,9 @@ impl Engine {
                 return Err(stale());
             }
         }
-        // A recycled row or switch can keep its own empty name while its inferred label changes.
-        if node.name != *own_name {
+        // A recycled row or switch can keep its own empty name while its inferred label changes. Reading the window again
+        // for that takes as long as the reading that has just ended.
+        if !fresh && node.name != *own_name {
             let t = self.target(hwnd)?;
             // Read as the listing was: from the top, a long table fills the reading before it comes to the rows that show.
             let found = |include_offscreen: bool| -> Done<bool> {
@@ -742,22 +743,32 @@ impl Engine {
                     .retryable(true)
                     .hint("observe the window again"));
                 }
-                Ok((self.live(hwnd, parsed.epoch, &node)?, node))
+                Ok((self.live(hwnd, parsed.epoch, &node, false)?, node))
             }
-            ElementTarget::Locator { .. } => {
+            ElementTarget::Locator { name, .. } => {
                 // The latest listing may be old, partial or limited to what is on screen: when it
                 // has no such control, or the control changed since, read the whole window once.
                 if self.ledger.latest(hwnd).is_some()
-                    && let Ok(found) = self.locate_listed(hwnd, target)
+                    && let Ok(found) = self.locate_listed(hwnd, target, false)
                 {
                     return Ok(found);
                 }
+                // What shows comes first: a list of a thousand rows takes seconds to its end. A page does not say what shows.
+                let pid = u32::try_from(hwnd).ok().and_then(screen::window).map(|w| w.pid);
+                if pid.is_some_and(|pid| !self.web.contains(&pid)) {
+                    self.observe(&ObserveRequest { include_offscreen: false, ..whole(hwnd) })?;
+                    match self.locate_listed(hwnd, target, true) {
+                        Ok(found) if name.as_deref().is_none_or(|n| n == found.1.name) => return Ok(found),
+                        Err(e) if e.code == ErrorCode::AmbiguousTarget => return Err(e),
+                        _ => {}
+                    }
+                }
                 self.observe(&whole(hwnd))?;
-                match self.locate_listed(hwnd, target) {
+                match self.locate_listed(hwnd, target, true) {
                     // A long table can fill that reading before it comes to the rows that show now.
                     Err(e) if e.code == ErrorCode::NotFound && self.ledger.latest(hwnd).is_some_and(|s| s.truncated) => {
                         self.observe(&ObserveRequest { include_offscreen: false, ..whole(hwnd) })?;
-                        self.locate_listed(hwnd, target).map_err(|shown| if shown.code == ErrorCode::NotFound { e } else { shown })
+                        self.locate_listed(hwnd, target, true).map_err(|shown| if shown.code == ErrorCode::NotFound { e } else { shown })
                     }
                     done => done,
                 }
@@ -793,9 +804,9 @@ impl Engine {
         (!now.is_empty() && window.contains(now.center())).then_some(now)
     }
 
-    fn locate_listed(&self, hwnd: u64, target: &ElementTarget) -> Done<(Ax, UiNode)> {
+    fn locate_listed(&self, hwnd: u64, target: &ElementTarget, fresh: bool) -> Done<(Ax, UiNode)> {
         let (epoch, node) = self.pick_listed(hwnd, target)?;
-        Ok((self.live(hwnd, epoch, &node)?, node))
+        Ok((self.live(hwnd, epoch, &node, fresh)?, node))
     }
 
     /// The control of the latest listing that a label means.
