@@ -14,7 +14,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use winhand_proto::protocol::*;
-use winhand_proto::wire::{read_frame_bounded, write_frame};
+use winhand_proto::wire::read_frame_bounded;
 
 static ENGINE: OnceLock<Turns<Engine>> = OnceLock::new();
 static STARTED: OnceLock<Instant> = OnceLock::new();
@@ -84,7 +84,7 @@ fn client(mut stream: UnixStream) {
     }
     while let Ok(Some((request, _))) = read_frame_bounded::<_, Value>(&mut stream, 0) {
         let (reply, body) = answer(request, &stream);
-        if write_frame(&mut stream, &reply, &body).is_err() {
+        if crate::multi::send(&mut stream, &reply, &body).is_err() {
             return;
         }
     }

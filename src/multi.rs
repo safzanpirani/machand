@@ -1,8 +1,8 @@
-//! Collect replies without losing earlier receipts when a later request fails.
+//! Collect and send replies without losing earlier receipts when a later request fails.
 
 use serde_json::{Value, json};
 use std::io::{self, Write};
-use winhand_proto::wire::MAX_HEADER_BYTES;
+use winhand_proto::wire::{MAX_HEADER_BYTES, WireError, write_frame};
 
 /// Count escaped JSON bytes without allocating another copy of a window listing.
 struct Space(usize);
@@ -16,6 +16,22 @@ impl Write for Space {
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
+fn too_long() -> Value {
+    json!({"code": "internal", "retryable": false,
+        "message": "this request ran but its reply did not fit; check the window before repeating it",
+        "hint": "ask for less in one request: fewer steps that read, or a smaller max_nodes"})
+}
+
+/// Send a reply. One that is too long fails before its first byte, so a short one can still tell what happened.
+pub fn send(to: &mut impl Write, reply: &Value, body: &[u8]) -> Result<(), WireError> {
+    match write_frame(to, reply, body) {
+        Err(WireError::HeaderTooLarge(_) | WireError::BodyTooLarge(_)) => {
+            write_frame(to, &json!({"id": reply["id"], "ok": false, "elapsed_ms": reply["elapsed_ms"], "error": too_long()}), &[])
+        }
+        done => done,
+    }
+}
+
 /// The iterator dispatches each request on demand. Stop before asking for the next one.
 pub fn collect(answers: impl Iterator<Item = Value>) -> Vec<Value> {
     // Room for the envelope, 15 commas and the final error, even with 20-digit id and elapsed_ms.
@@ -23,8 +39,7 @@ pub fn collect(answers: impl Iterator<Item = Value>) -> Vec<Value> {
     let mut replies = Vec::with_capacity(answers.size_hint().0);
     for reply in answers {
         if serde_json::to_writer(&mut space, &reply).is_err() {
-            replies.push(json!({"ok": false, "error": {"code": "internal", "retryable": false,
-                "message": "this request ran but its reply did not fit; check the window before repeating it"}}));
+            replies.push(json!({"ok": false, "error": too_long()}));
             break;
         }
         // A batch and a timed-out wait both have successful envelopes. A settle limit,
@@ -43,7 +58,7 @@ pub fn collect(answers: impl Iterator<Item = Value>) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use winhand_proto::wire::write_frame;
+    use winhand_proto::wire::read_frame;
 
     #[test]
     fn a_failed_batch_or_wait_stops_the_next_action() {
@@ -64,5 +79,18 @@ mod tests {
         assert_eq!(replies[2]["error"]["retryable"], false);
         let frame = json!({"ok":true,"id":u64::MAX,"elapsed_ms":u64::MAX,"result":{"kind":"multi","replies":replies}});
         write_frame(&mut io::sink(), &frame, &[]).unwrap();
+    }
+
+    #[test]
+    fn a_reply_that_does_not_fit_is_still_answered() {
+        let mut line = Vec::new();
+        let view = "a".repeat(MAX_HEADER_BYTES);
+        send(&mut line, &json!({"ok":true,"id":7,"elapsed_ms":30,"result":{"kind":"observe","compact_text":view}}), &[]).unwrap();
+        send(&mut line, &json!({"ok":true,"id":8}), b"picture").unwrap();
+        let mut line = line.as_slice();
+        let (short, _) = read_frame::<_, Value>(&mut line).unwrap().unwrap();
+        assert_eq!((&short["id"], &short["ok"], &short["error"]["retryable"]), (&json!(7), &json!(false), &json!(false)));
+        let (next, body) = read_frame::<_, Value>(&mut line).unwrap().unwrap();
+        assert_eq!((&next["id"], body.as_slice()), (&json!(8), b"picture".as_slice()));
     }
 }
