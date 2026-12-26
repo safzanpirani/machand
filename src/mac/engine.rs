@@ -1517,8 +1517,10 @@ fn press(t: &Target, el: &Ax, role: &str, what: &str) -> Done<(&'static str, Str
             let wait = if opens_menu(role) && !what.starts_with("menu command") { 250 } else { 120 };
             let mut text = watch.report(Duration::from_millis(wait));
             // Some boxes take the press and stay as they are. Others ask first, and may open their question late.
-            if before.is_some() && !text.contains("; opened") && !wait_for(1_000, || box_state(el) != before) {
-                text += &watch.opened().map_or(SAME.to_string(), |o| format!("; {o}"));
+            if let Some(old) = before && !text.contains("; opened") && !wait_for(1_000, || box_state(el).is_some_and(|now| now != old)) {
+                // A page that draws the box anew leaves this one without a state. Then nothing says that it stayed.
+                let same = if box_state(el) == Some(old) { SAME } else { "" };
+                text += &watch.opened().map_or(same.to_string(), |o| format!("; {o}"));
             }
             Ok((tier, format!("{done} {what}{text}")))
         }
