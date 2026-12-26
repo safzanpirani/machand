@@ -127,6 +127,13 @@ pub fn cut_off(old: &str, now: &str, text: &str) -> Option<usize> {
     (!came.is_empty() && came.len() < text.len() && text.starts_with(came)).then(|| came.chars().count())
 }
 
+/// Whether a box shows `value` in its own way: in other capitals, or a number with its unit, as "14 pt" for 14.
+pub fn shows(now: &str, value: &str) -> bool {
+    let (now, value) = (now.trim().to_lowercase(), value.trim().to_lowercase());
+    let number = value.ends_with(|c: char| c.is_ascii_digit()) && value.parse::<f64>().is_ok();
+    now == value || number && now.strip_prefix(&value).is_some_and(|unit| !unit.contains(|c: char| c.is_ascii_digit()))
+}
+
 /// Which of a menu's titles is meant. The dots may be left out, unless they are all that tells two commands apart:
 /// "Empty Trash" and "Empty Trash…".
 pub fn titled(titles: &[String], want: &str) -> Option<usize> {
@@ -229,6 +236,16 @@ mod tests {
         assert_eq!(cut_off("", "so 🙂", "so :)"), None);
         assert_eq!(cut_off("old", "newold", "new"), None);
         assert_eq!(cut_off("old", "old", "new"), None);
+    }
+
+    #[test]
+    fn a_box_may_write_a_value_its_own_way_but_not_another_value() {
+        for (now, value) in [("14 pt", "14"), ("100%", "100"), ("Helvetica", "helvetica"), ("14", " 14 ")] {
+            assert!(shows(now, value), "{now:?} for {value:?}");
+        }
+        for (now, value) in [("140 pt", "14"), ("14.5 pt", "14"), ("Helvetica Neue", "Helvetica"), ("", "14"), ("14 pt", "")] {
+            assert!(!shows(now, value), "{now:?} for {value:?}");
+        }
     }
 
     #[test]

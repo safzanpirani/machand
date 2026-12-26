@@ -91,6 +91,14 @@ pub fn is_expected(role: &str, name: &str, want_role: Option<&str>, want_name: O
     want_role.is_none_or(|r| norm_role(r) == norm_role(role)) && want_name.is_none_or(|n| n == name)
 }
 
+/// The most steps that a slider or stepper is moved to reach a value.
+pub const STEPS: u8 = 40;
+
+/// Whether a stepper cannot get to a value in time. Its first step led from `before` to `now`.
+pub fn too_far(before: f64, now: f64, want: f64) -> bool {
+    (want - now).abs() > (now - before).abs() * f64::from(STEPS - 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +109,17 @@ mod tests {
         assert!(is_expected("PopUpButton", "Size", Some("pop_up_button"), Some("Size")));
         assert!(!is_expected("Button", "Delete", None, Some("Cancel")));
         assert!(!is_expected("Button", "Delete", Some("CheckBox"), Some("Delete")));
+    }
+
+    #[test]
+    fn a_stepper_goes_as_far_as_its_steps_reach() {
+        // A year from the beginning of its range, a font size, and an empty year whose first step is this year.
+        assert!(too_far(1.0, 2.0, 2026.0));
+        assert!(!too_far(12.0, 13.0, 14.0));
+        assert!(!too_far(0.0, 2026.0, 2030.0));
+        assert!(!too_far(0.0, 1.0, 40.0));
+        assert!(too_far(0.0, 1.0, 41.0));
+        assert!(too_far(0.0, -1.0, -41.0));
     }
 
     #[test]

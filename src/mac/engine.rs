@@ -1712,15 +1712,17 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
         return Err(RpcError::new(ErrorCode::Unsupported, format!("{} {name} takes no value", node.role))
             .hint("type into it, or press it"));
     }
-    let before = el.text("AXValue");
+    let before = el.attr("AXValue").ok();
     let page_editor = in_page(el) && el.text("AXRole").as_deref() == Some("AXTextArea");
     if !page_editor {
         el.set("AXValue", &Cf::string(value)).map_err(|e| act_error(e, node))?;
     }
     let secret = el.text("AXSubrole").as_deref() == Some("AXSecureTextField");
-    if !secret && !wait_for(if page_editor { 0 } else { 400 }, || el.text("AXValue").as_deref() == Some(value)) {
+    // Only a field for text must show what it was given.
+    let shows = |now: String| now == value || node.role != "Edit" && keys::shows(&now, value);
+    if !secret && !wait_for(if page_editor { 0 } else { 400 }, || el.text("AXValue").is_some_and(shows)) {
         // Editors in web pages ignore a new value: replace what they hold by typing over it.
-        if page_editor && let Some(old) = before {
+        if page_editor && let Some(old) = before.as_ref().and_then(Cf::as_string) {
             keys_to(t, el)?;
             el.set_selection(0, old.encode_utf16().count()).map_err(|e| act_error(e, node))?;
             if value.is_empty() {
@@ -1733,6 +1735,10 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
             if wait_for(600, || el.text("AXValue").is_some_and(|v| v == value || value.is_empty() && v.trim().is_empty())) {
                 return Ok(format!("{} {name}", if value.is_empty() { "cleared" } else { "typed over" }));
             }
+        }
+        // A date is no text, and a box may write a value in a way of its own.
+        if node.role != "Edit" && el.attr("AXValue").is_ok_and(|now| before != Some(now)) {
+            return Ok(format!("set {name}; it changed, but does not show the value as it was given, so read it"));
         }
         return Err(unconfirmed(&format!("the value of {name}")));
     }
@@ -1754,7 +1760,9 @@ fn set_range(t: &Target, el: &Ax, node: &UiNode, want: f64) -> Done<(&'static st
         return fail(ErrorCode::InvalidRequest, format!("{:?} goes from {low} to {high}", node.name));
     }
     let close = |slack: f64| now().is_some_and(|v| (v - want).abs() <= slack);
-    let fine = (high - low) / 1_000.0;
+    // Years go from 1 to 275760, and near is not enough there. A stepper comes to the value or it does not.
+    let stepper = node.role == "Spinner";
+    let fine = if stepper { 1e-6 } else { (high - low) / 1_000.0 };
     let done = |tier| Ok((tier, format!("set {:?} to {}", node.name, now().unwrap_or(want))));
     let start = now();
     let set = el.set("AXValue", &Cf::number(want));
@@ -1766,7 +1774,8 @@ fn set_range(t: &Target, el: &Ax, node: &UiNode, want: f64) -> Done<(&'static st
     if wait_for(if set.is_ok() { 200 } else { 0 }, || close(fine)) {
         return done("ax_value");
     }
-    if let Some(rect) = el.rect().filter(|r| !r.is_empty() && high > low && r.width > r.height) {
+    // A stepper has no track to click on.
+    if let Some(rect) = el.rect().filter(|r| !stepper && !r.is_empty() && high > low && r.width > r.height) {
         // The middle of the knob, which is about as wide as the track is tall, marks the value.
         let knob = f64::from(rect.height).min(f64::from(rect.width) / 4.0);
         let along = (want - low) / (high - low) * (f64::from(rect.width) - knob) + knob / 2.0;
@@ -1776,11 +1785,16 @@ fn set_range(t: &Target, el: &Ax, node: &UiNode, want: f64) -> Done<(&'static st
             wait_for(300, || close(fine));
         }
     }
-    for _ in 0..40 {
+    for n in 0..roles::STEPS {
         let Some(before) = now().filter(|_| !close(fine) && !out_of_time()) else { break };
         let step = if before < want { "AXIncrement" } else { "AXDecrement" };
         if el.perform(step).is_err() || !wait_for(150, || now() != Some(before)) {
             break;
+        }
+        if stepper && n == 0 && let Some(v) = now().filter(|v| roles::too_far(before, *v, want)) {
+            let _ = el.perform(if before < want { "AXDecrement" } else { "AXIncrement" });
+            return Err(RpcError::new(ErrorCode::Unsupported, format!("{:?} goes in steps of {}, too many from {before} to {want}", node.name, (v - before).abs()))
+                .hint("type the value into it, or into the field beside it"));
         }
         // One step past the value: the slider has no closer position on this side.
         if now().is_some_and(|v| (v - want).abs() >= (before - want).abs()) {
@@ -1789,11 +1803,11 @@ fn set_range(t: &Target, el: &Ax, node: &UiNode, want: f64) -> Done<(&'static st
     }
     // What was close before did not take the value either, when it has not moved.
     let moved = now() != start;
-    if moved && close((high - low) / 25.0) {
+    if moved && close(if stepper { fine } else { (high - low) / 25.0 }) {
         return done("posted_click");
     }
     if let (false, Err(e)) = (moved, set) {
-        return Err(act_error(e, node));
+        return Err(act_error(e, node).hint("type into it, or press it"));
     }
     Err(unconfirmed(&format!("the value of {:?}, which shows {}", node.name, now().unwrap_or(f64::NAN))))
 }
