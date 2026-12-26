@@ -303,6 +303,20 @@ pub fn awake(deadline: Instant) -> Done<bool> {
     Ok(waited)
 }
 
+/// When the request of this thread runs out.
+fn deadline() -> Instant {
+    FRONT.with_borrow(|f| f.as_ref().map_or_else(Instant::now, |f| f.deadline))
+}
+
+/// Refuse once the request ran out. Nobody waits for the answer any more, so an act must not follow either.
+fn in_time() -> Done<()> {
+    if Instant::now() < deadline() {
+        return Ok(());
+    }
+    Err(RpcError::new(ErrorCode::Timeout, "request expired while the window was read; nothing was done")
+        .hint("the app answers slowly: allow more time (deadline_ms), or observe fewer max_nodes"))
+}
+
 /// Everything a name can refer to, including controls scrolled out of view.
 fn whole(hwnd: u64) -> ObserveRequest {
     ObserveRequest { max_nodes: 5_000, include_offscreen: true, ..ObserveRequest::for_hwnd(hwnd) }
@@ -440,7 +454,7 @@ impl Engine {
         let mut root = look()?;
         // While the display sleeps, macOS gives no accessibility window its number. It may have fallen asleep since the
         // request began. Nothing has been done to the window yet.
-        let deadline = FRONT.with_borrow(|f| f.as_ref().map_or_else(Instant::now, |f| f.deadline));
+        let deadline = deadline();
         if root.is_none() && awake(deadline.min(Instant::now() + WAKE))? {
             if Instant::now() >= deadline {
                 return fail(ErrorCode::Timeout, "request expired while the display woke; nothing was done");
@@ -485,6 +499,8 @@ impl Engine {
         // The last field says the element is an item of a list, which some apps call a plain group.
         let mut stack = vec![(t.root.clone(), 0u16, t.rect, false)];
         while let Some((el, depth, clip, listed)) = stack.pop() {
+            // The time limit of accessibility counts for one call. An app that is only slow can take minutes for a window.
+            in_time()?;
             if nodes.len() >= scope.max_nodes {
                 truncated = true;
                 break;
@@ -556,7 +572,9 @@ impl Engine {
         let new = self.ledger.latest(req.hwnd).is_none();
         // Dialogs and pop-ups of a browser hold no page.
         if web && new && scope.traverse_document && t.root.text("AXSubrole").as_deref() == Some("AXStandardWindow") {
-            let until = Instant::now() + Duration::from_millis(PAGE_WAIT);
+            // Of a short request, half the time is kept to tell what is there.
+            let wait = deadline().saturating_duration_since(Instant::now()) / 2;
+            let until = Instant::now() + wait.min(Duration::from_millis(PAGE_WAIT));
             while !walked.2 && lacks_page(&walked.0) && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(150));
                 walked = self.walk(&t, scope)?;
@@ -680,6 +698,7 @@ impl Engine {
                 return Err(stale());
             }
         }
+        in_time()?;
         Ok(el.clone())
     }
 
@@ -1801,6 +1820,8 @@ pub fn wait_change(engine: &Mutex<Engine>, req: &WaitChangeRequest) -> Done<Resp
                     // A window that closed no longer holds the text.
                     (WaitCondition::TextGone { .. }, Err(e)) if e.code == ErrorCode::NotFound
                         && u32::try_from(req.hwnd).is_ok_and(|id| screen::window(id).is_none()) => true,
+                    // The request ran out during this look, and with it the wait.
+                    (_, Err(e)) if e.code == ErrorCode::Timeout => false,
                     (_, Err(e)) => return Err(e),
                 }
             }
