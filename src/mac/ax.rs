@@ -306,31 +306,29 @@ impl Ax {
     }
 
     pub fn actions(&self) -> Vec<String> {
-        self.names(AXUIElementCopyActionNames)
+        self.names(AXUIElementCopyActionNames).unwrap_or_default()
     }
 
     /// Whether the element names this attribute. Some apps answer for one they do not have, and accept a new value for it.
     pub fn has(&self, name: &str) -> bool {
-        self.names(AXUIElementCopyAttributeNames).iter().any(|n| n == name)
+        self.names(AXUIElementCopyAttributeNames).is_ok_and(|names| names.iter().any(|n| n == name))
     }
 
-    fn names(&self, ask: unsafe extern "C" fn(CFTypeRef, *mut CFTypeRef) -> AXError) -> Vec<String> {
+    fn names(&self, ask: unsafe extern "C" fn(CFTypeRef, *mut CFTypeRef) -> AXError) -> Result<Vec<String>, AxFailure> {
         let mut out = std::ptr::null();
-        if unsafe { ask(self.0.raw(), &mut out) } != 0 {
-            return Vec::new();
-        }
-        unsafe { Cf::owned(out) }
+        check(unsafe { ask(self.0.raw(), &mut out) })?;
+        Ok(unsafe { Cf::owned(out) }
             .and_then(|a| a.as_array())
             .unwrap_or_default()
             .iter()
             .filter_map(Cf::as_string)
-            .collect()
+            .collect())
     }
 
-    /// Many apps say yes to an action that a control does not have, and do nothing. So its own list decides, if it has one.
+    /// Many apps accept and ignore unknown actions. A successful empty list means none are available.
     pub fn perform(&self, action: &str) -> Result<(), AxFailure> {
-        let can = self.actions();
-        if !can.is_empty() && !can.iter().any(|a| a == action) {
+        let can = self.names(AXUIElementCopyActionNames)?;
+        if !can.iter().any(|a| a == action) {
             return Err(AxFailure::Unsupported);
         }
         let name = Cf::string(action);
