@@ -123,6 +123,10 @@ pub fn typing(role: &str, has_text_range: bool) -> Typing {
 pub fn cut_off(old: &str, now: &str, text: &str) -> Option<usize> {
     let bare = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
     let (old, now, text) = (bare(old), bare(now), bare(text));
+    // It was selected and has been replaced, also when the new text begins with the old one twice.
+    if now == text {
+        return None;
+    }
     let came = now.strip_prefix(&old)?;
     (!came.is_empty() && came.len() < text.len() && text.starts_with(came)).then(|| came.chars().count())
 }
@@ -236,6 +240,8 @@ mod tests {
         assert_eq!(cut_off("", "so 🙂", "so :)"), None);
         assert_eq!(cut_off("old", "newold", "new"), None);
         assert_eq!(cut_off("old", "old", "new"), None);
+        // "1" was selected and became "11".
+        assert_eq!(cut_off("1", "11", "11"), None);
     }
 
     #[test]
