@@ -2030,7 +2030,8 @@ fn window_state(t: &Target, state: WindowStateOp) -> Done<(&'static str, String)
         }
         WindowStateOp::Minimize => t.root.set("AXMinimized", &Cf::bool(true)).map_err(refuse)?,
         WindowStateOp::Restore => t.root.set("AXMinimized", &Cf::bool(false)).map_err(refuse)?,
-        WindowStateOp::Maximize => button("AXZoomButton")?,
+        // The green button would switch to full screen, on a Space of its own, and the next press back again.
+        WindowStateOp::Maximize => return maximize(t),
         // An app that ends with its last window can be gone before it answers.
         WindowStateOp::Close => match button("AXCloseButton") {
             Err(_) if u32::try_from(t.hwnd).is_ok_and(|id| wait_for(1_000, || screen::window(id).is_none())) => {}
@@ -2038,6 +2039,35 @@ fn window_state(t: &Target, state: WindowStateOp) -> Done<(&'static str, String)
         },
     }
     Ok(("window_state", format!("window {state:?}")))
+}
+
+/// Fill what the menu bar and the Dock leave free on the window's display.
+fn maximize(t: &Target) -> Done<(&'static str, String)> {
+    if t.root.flag("AXFullScreen") == Some(true) {
+        return Ok(("window_state", "the window is in full screen already".into()));
+    }
+    let cannot = |why: String| RpcError::new(ErrorCode::Unsupported, format!("the window cannot be maximized: {why}"));
+    if !t.root.settable("AXSize") {
+        return Err(cannot("its size is fixed".into()));
+    }
+    if t.root.flag("AXMinimized") == Some(true) {
+        t.root.set("AXMinimized", &Cf::bool(false)).map_err(|e| cannot(e.to_string()))?;
+    }
+    let area = screen::work_area(t.rect);
+    let corner = || t.root.set_point("AXPosition", f64::from(area.x), f64::from(area.y));
+    // Placed again at its final size, as `Place` does.
+    corner()
+        .and_then(|()| t.root.set_size("AXSize", f64::from(area.width), f64::from(area.height)))
+        .and_then(|()| corner())
+        .map_err(|e| cannot(e.to_string()))?;
+    // Some windows grow by whole lines of text, and end a little smaller.
+    let full = |r: Rect| area.width - r.width < 40 && area.height - r.height < 40;
+    wait_for(500, || t.root.rect().is_some_and(full));
+    let now = t.root.rect().unwrap_or(t.rect);
+    if !full(now) && (now.width, now.height) == (t.rect.width, t.rect.height) {
+        return Err(cannot("it kept its size".into()));
+    }
+    Ok(("window_state", format!("window now at ({}, {}) {}x{}", now.x, now.y, now.width, now.height)))
 }
 
 // ── requests that wait without holding the engine ───────────────────────────────────────────

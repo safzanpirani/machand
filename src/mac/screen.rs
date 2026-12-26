@@ -194,6 +194,30 @@ pub fn displays() -> (VirtualDesktop, Vec<DisplayInfo>) {
     (VirtualDesktop::new(left, top, right - left, bottom - top), list)
 }
 
+/// What the menu bar and the Dock leave free on the display that holds the middle of `window`.
+pub fn work_area(window: Rect) -> Rect {
+    let displays = displays().1;
+    let main = displays.iter().find(|d| d.is_primary).map_or(Rect::default(), |d| d.bounds);
+    let whole = displays.iter().map(|d| d.bounds).find(|b| b.contains(window.center())).unwrap_or(main);
+    // AppKit counts upwards from the lower edge of the main display.
+    let flip = |r: CGRect| {
+        let top = f64::from(main.height) - r.origin.b - r.size.b;
+        Rect::new(r.origin.a as i32, top as i32, r.size.a as i32, r.size.b as i32)
+    };
+    let free = autoreleasepool(|_| unsafe {
+        let screens: Retained<AnyObject> = msg_send![class!(NSScreen), screens];
+        let n: usize = msg_send![&*screens, count];
+        (0..n).find_map(|i| {
+            let screen: Retained<AnyObject> = msg_send![&*screens, objectAtIndex: i];
+            let (frame, free): (CGRect, CGRect) = (msg_send![&*screen, frame], msg_send![&*screen, visibleFrame]);
+            (flip(frame) == whole).then(|| flip(free))
+        })
+    });
+    // AppKit may learn late or never of a display that changed while this process runs. The menu bar still
+    // pushes a window down that is as large as the display.
+    free.unwrap_or(whole)
+}
+
 fn workspace() -> Retained<AnyObject> {
     unsafe { msg_send![class!(NSWorkspace), sharedWorkspace] }
 }
