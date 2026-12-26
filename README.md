@@ -80,7 +80,7 @@ macOS then asks for two permissions. Turn on MacHand under System Settings > Pri
 
 `install.sh` puts `MacHand.app` into `~/Applications`, starts it at login and links the command to `~/.local/bin/machand`. If your shell does not find `machand`, add `~/.local/bin` to your PATH. The script signs the app with a certificate that it makes on your Mac, so an update keeps the permissions. To update, run the first two lines again. If the new version does not start, the script puts the old one back.
 
-To remove it:
+To remove it, first quit a program that [shows the acts](#showing-the-acts), because it listens in the folder that goes:
 
 ```sh
 launchctl bootout gui/$(id -u)/dev.safzan.machand

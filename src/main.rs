@@ -55,6 +55,22 @@ pub fn socket_path() -> PathBuf {
     support().join("MacHand/daemon.sock")
 }
 
+/// Makes room for the daemon's socket. MACHAND_SOCKET can name any file, and only a socket that nobody answers any more
+/// may go.
+#[cfg(any(target_os = "macos", test))]
+fn clear_socket(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(info) = std::fs::symlink_metadata(path) else { return Ok(()) };
+    if !info.file_type().is_socket() {
+        return Err(format!("{} is not a socket, so it was left alone; move it away, or name another path in MACHAND_SOCKET", path.display()));
+    }
+    match UnixStream::connect(path) {
+        Ok(_) => Err(format!("another machand already answers on {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) => Err(format!("{} may still be in use: {e}", path.display())),
+    }
+}
+
 fn support() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Library/Application Support")
 }
@@ -171,4 +187,25 @@ fn serve() -> ExitCode {
 fn serve() -> ExitCode {
     eprintln!("machand: the daemon runs on macOS only");
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_socket_that_nobody_answers_is_deleted() {
+        let path = std::env::temp_dir().join(format!("mh-{}-serve.sock", std::process::id()));
+        assert_eq!(clear_socket(&path), Ok(()));
+        let daemon = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(clear_socket(&path).is_err());
+        assert!(path.exists());
+        drop(daemon);
+        assert_eq!(clear_socket(&path), Ok(()));
+        assert!(!path.exists());
+        std::fs::write(&path, "a key").unwrap();
+        assert!(clear_socket(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"a key");
+        std::fs::remove_file(&path).unwrap();
+    }
 }

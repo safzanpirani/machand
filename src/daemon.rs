@@ -43,10 +43,7 @@ pub fn serve() -> Result<(), String> {
     if !info.is_dir() || info.mode() & 0o077 != 0 || info.uid() != unsafe { getuid() } {
         return Err(format!("{} must be a private directory owned by this user", dir.display()));
     }
-    if UnixStream::connect(&path).is_ok() {
-        return Err(format!("another machand already answers on {}", path.display()));
-    }
-    let _ = std::fs::remove_file(&path);
+    crate::clear_socket(&path)?;
     let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
     Ax::set_default_timeout();
