@@ -955,7 +955,7 @@ impl Engine {
             },
             ActionKind::Expand | ActionKind::Collapse => {
                 let open = matches!(req.kind, ActionKind::Expand);
-                let (el, node) = outer(self.locate(t, &req.target)?, &[("AXRow", "TreeItem"), ("AXComboBox", "ComboBox")]);
+                let (el, node) = outer(t, self.locate(t, &req.target)?, &["AXRow", "AXComboBox"])?;
                 let flags = ["AXDisclosing", "AXExpanded"];
                 // Only what the element names is a state, and only what it lets one set can be set: Chrome answers for
                 // every control, and both Chrome and AppKit accept a value that they then drop.
@@ -1003,7 +1003,7 @@ impl Engine {
                 set_range(t, &el, &node, *value)
             }
             ActionKind::SetValue { value, submit } => {
-                let (el, node) = outer(self.locate(t, &req.target)?, &[("AXComboBox", "ComboBox")]);
+                let (el, node) = outer(t, self.locate(t, &req.target)?, &["AXComboBox"])?;
                 let done = set_value(t, &el, &node, value)?;
                 if *submit {
                     submit_field(t, &el)?;
@@ -1033,7 +1033,7 @@ impl Engine {
                     keyboard_pid(t, Some(&el))?;
                     (el, "the focused field".to_string())
                 } else {
-                    let (el, node) = outer(self.locate(t, &req.target)?, &[("AXComboBox", "ComboBox")]);
+                    let (el, node) = outer(t, self.locate(t, &req.target)?, &["AXComboBox"])?;
                     (el, format!("{:?}", node.name))
                 };
                 let tier = type_into(t, &el, text, no_element)?;
@@ -1468,18 +1468,25 @@ fn select(el: &Ax) -> Result<(), AxFailure> {
 const SAME: &str = "; its state did not change";
 
 /// A row and the picture in it, or a box and its arrow, often share one name, and that name picks the inner one. This
-/// goes from there to the holder, for acts that only the holder takes. `roles` are the holders, as macOS and as listings name them.
-fn outer((el, node): (Ax, UiNode), roles: &[(&str, &str)]) -> (Ax, UiNode) {
+/// goes from there to the holder, for acts that only the holder takes. A differently named button is not its holder.
+fn outer(t: &Target, (el, node): (Ax, UiNode), roles: &[&str]) -> Done<(Ax, UiNode)> {
     let folds = |e: &Ax| e.has("AXDisclosing") || e.has("AXExpanded");
-    if node.role == "Button" && !folds(&el) {
+    if node.role == "Button" && !node.name.is_empty() && !folds(&el) {
         for holder in std::iter::successors(el.element("AXParent"), |e| e.element("AXParent")).take(3) {
             let role = holder.text("AXRole").unwrap_or_default();
-            if let Some((_, role)) = roles.iter().find(|(r, _)| *r == role).filter(|_| folds(&holder)) {
-                return (holder, UiNode { role: (*role).into(), ..node });
+            if roles.contains(&role.as_str()) && folds(&holder) {
+                let scope = ObserveScope { max_nodes: 5_000, max_depth: 64, include_offscreen: true, traverse_document: true };
+                let (nodes, elements, _) = Engine::walk_from(t, scope, Some(&holder))?;
+                if let Some(parent) = nodes.into_iter().next().filter(|n| n.name == node.name)
+                    && elements.iter().any(|child| child.el == el)
+                {
+                    return Ok((holder, parent));
+                }
+                break;
             }
         }
     }
-    (el, node)
+    Ok((el, node))
 }
 
 /// The state of a box or a disclosure triangle. In a page that is still being built it has none.
