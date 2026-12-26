@@ -1968,6 +1968,11 @@ pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep, request_deadline: Insta
         _ => selector.matches(w),
     };
     loop {
+        // The list of menu bar apps is kept for a while, and an app that just started is not in it.
+        if start.elapsed() > Duration::from_secs(3) {
+            let mut engine = engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            engine.menu_apps.take_if(|(at, _)| at.elapsed() > Duration::from_secs(1));
+        }
         let windows = list();
         if let Some(w) = windows.iter().find(|w| !known(w) && w.hwnd & MENU_BAR == 0 && !w.is_minimized && wanted(w)) {
             give_back(w.pid);
