@@ -897,6 +897,9 @@ impl Engine {
                     Err(e) if e.code == ErrorCode::Unsupported => {
                         click_on(t, &el, None, MouseButton::Left, 1)
                     }
+                    Ok((_, said)) if matches!(req.kind, ActionKind::Toggle) && said.ends_with(SAME) => {
+                        Err(unconfirmed(&format!("the change of {:?}", node.name)))
+                    }
                     done => done,
                 }
             }
@@ -1369,6 +1372,14 @@ fn select(el: &Ax) -> Result<(), AxFailure> {
     Err(AxFailure::Unsupported)
 }
 
+/// The end of a receipt when a box took the press and shows the same state as before.
+const SAME: &str = "; its state did not change";
+
+/// The state of a box or a disclosure triangle. In a page that is still being built it has none.
+fn box_state(el: &Ax) -> Option<i64> {
+    toggle_value(&el.attr("AXValue").ok()?)
+}
+
 fn press(t: &Target, el: &Ax, role: &str, what: &str) -> Done<(&'static str, String)> {
     if el.flag("AXEnabled") == Some(false) {
         return fail(ErrorCode::InvalidRequest, format!("{what} is disabled"));
@@ -1376,6 +1387,7 @@ fn press(t: &Target, el: &Ax, role: &str, what: &str) -> Done<(&'static str, Str
     let_settle(t.hwnd);
     let watch = Watch::new(t.pid);
     el.set_timeout(PRESS_WAIT);
+    let before = if role == "CheckBox" { box_state(el) } else { None };
     let (tier, done, result) = if press_of(role) == Press::Select {
         match select(el) {
             // Rows in web pages and some lists take a press instead.
@@ -1389,7 +1401,12 @@ fn press(t: &Target, el: &Ax, role: &str, what: &str) -> Done<(&'static str, Str
         Ok(()) => {
             // Most presses open nothing: look briefly, longer where a menu is expected.
             let wait = if opens_menu(role) && !what.starts_with("menu command") { 250 } else { 120 };
-            Ok((tier, format!("{done} {what}{}", watch.report(Duration::from_millis(wait)))))
+            let mut text = watch.report(Duration::from_millis(wait));
+            // Some boxes take the press and stay as they are. Others ask first, and may open their question late.
+            if before.is_some() && !text.contains("; opened") && !wait_for(400, || box_state(el) != before) {
+                text += &watch.opened().map_or(SAME.into(), |o| format!("; {o}"));
+            }
+            Ok((tier, format!("{done} {what}{text}")))
         }
         // The app is inside the press. An open menu or dialog holds it there, and that is success.
         Err(AxFailure::NoAnswer) => match watch.opened() {
@@ -1605,7 +1622,7 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
         if !on && kind == "radio button" {
             return fail(ErrorCode::InvalidRequest, "a radio button turns off when another one is turned on");
         }
-        let state = || el.attr("AXValue").ok().as_ref().and_then(toggle_value);
+        let state = || box_state(el);
         let mut current = None;
         if !wait_for(PAGE_WAIT, || {
             current = state();
