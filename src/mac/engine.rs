@@ -1834,11 +1834,14 @@ fn choose(t: &Target, el: &Ax, name: &str, option: &str) -> Done<String> {
     let pick = options.iter().find(|i| title(i) == option).or_else(|| {
         options.iter().find(|i| title(i).trim().to_lowercase() == option.trim().to_lowercase())
     });
-    let Some(pick) = pick else {
-        // Never leave a menu open: it takes the person's next key presses.
+    // Never leave a menu open: it takes the person's next key presses.
+    let close_menu = || {
         for menu in el.elements("AXChildren").unwrap_or_default() {
             let _ = menu.perform("AXCancel");
         }
+    };
+    let Some(pick) = pick else {
+        close_menu();
         if options.is_empty() && has_keyboard(t) {
             let _ = input::press_keys(t.pid, keys::Chord { flags: 0, key: 53 });
         }
@@ -1852,6 +1855,7 @@ fn choose(t: &Target, el: &Ax, name: &str, option: &str) -> Done<String> {
     if wait_for(600, || el.text("AXValue").is_some_and(|v| v.trim() == option.trim() || v == chosen)) {
         return Ok(format!("chose {option:?} in {name}"));
     }
+    close_menu();
     Err(unconfirmed(&format!("the choice in {name}")))
 }
 
