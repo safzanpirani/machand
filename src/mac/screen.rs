@@ -282,6 +282,16 @@ pub fn bundle_url(pid: i32) -> Option<Cf> {
     })
 }
 
+/// The file name of the app a process runs from, such as "Safari.app". Unlike the name of the process it is not translated.
+pub fn bundle_name(pid: i32) -> Option<String> {
+    autoreleasepool(|_| unsafe {
+        let app: Option<Retained<AnyObject>> = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+        let url: Option<Retained<AnyObject>> = msg_send![&*app?, bundleURL];
+        let name: Option<Retained<AnyObject>> = msg_send![&*url?, lastPathComponent];
+        Cf::borrowed(Retained::as_ptr(&name?).cast())?.as_string()
+    })
+}
+
 /// Running apps without a Dock icon: the ones that may live in the menu bar only.
 pub const ACCESSORY: isize = 1;
 /// Running apps with a Dock icon and menus of their own.

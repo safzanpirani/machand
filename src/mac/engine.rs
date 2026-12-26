@@ -2199,8 +2199,7 @@ pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep, request_deadline: Insta
     // An app is named by its bundle; a file or URL opens in whatever app owns it.
     let stem = step.path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     let app = stem.strip_suffix(".app").unwrap_or(stem);
-    let selector = step.wait_window.clone().unwrap_or(WindowSelector { title: None, process: Some(app.into()) });
-    let document = step.wait_window.is_none() && (is_file && !stem.ends_with(".app") || step.path.contains(':'));
+    let document = is_file && !stem.ends_with(".app") || step.path.contains(':');
     let handler = if document { screen::handler(&step.path) } else { None };
     let known = |w: &WindowInfo| before.iter().any(|b| b.hwnd == w.hwnd);
     let found = |w: WindowInfo, new_window: bool| ResponsePayload::Launch {
@@ -2216,11 +2215,19 @@ pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep, request_deadline: Insta
         front_use(opened as i32);
         front_look();
     };
-    // A file or link belongs to the app that opens its kind, whatever that app is called.
-    let wanted = |w: &WindowInfo| match (&handler, document) {
-        (Some(url), true) => screen::bundle_url(w.pid as i32).as_ref() == Some(url),
+    // A file or link belongs to the app that opens its kind, whatever that app is called. An app is known by the
+    // file name of its bundle: the process of "Visual Studio Code" is called "Code".
+    let ours = |pid: i32| match (&handler, document) {
+        (Some(url), true) => screen::bundle_url(pid).as_ref() == Some(url),
         (None, true) => false,
-        _ => selector.matches(w),
+        _ => screen::bundle_name(pid).is_some_and(|name| name.to_lowercase() == format!("{}.app", app.to_lowercase())),
+    };
+    let named = WindowSelector { title: None, process: Some(app.into()) };
+    // Who names a window to wait for gets the app without one only when the time is up.
+    let bare_after = if step.wait_window.is_some() { deadline - start } else { Duration::from_secs(3) };
+    let wanted = |w: &WindowInfo| match &step.wait_window {
+        Some(selector) => selector.matches(w),
+        None => !document && named.matches(w) || ours(w.pid as i32),
     };
     loop {
         // The list of menu bar apps is kept for a while, and an app that just started is not in it.
@@ -2229,6 +2236,10 @@ pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep, request_deadline: Insta
             engine.menu_apps.take_if(|(at, _)| at.elapsed() > Duration::from_secs(1));
         }
         let windows = list();
+        // The app may come forward long before its window, or without one.
+        if let Some(pid) = screen::front_pid().filter(|&pid| ours(pid)) {
+            give_back(pid as u32);
+        }
         if let Some(w) = windows.iter().find(|w| !known(w) && w.hwnd & MENU_BAR == 0 && !w.is_minimized && wanted(w)) {
             give_back(w.pid);
             return Ok(found(w.clone(), true));
@@ -2238,7 +2249,7 @@ pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep, request_deadline: Insta
         let old = windows.iter().find(|w| known(w) && w.hwnd & MENU_BAR == 0 && wanted(w));
         let bare = windows.iter().find(|w| w.hwnd & MENU_BAR != 0 && wanted(w));
         let waited = start.elapsed();
-        if let Some(w) = old.filter(|_| waited > Duration::from_millis(1_200)).or(bare.filter(|_| waited > Duration::from_secs(3))) {
+        if let Some(w) = old.filter(|_| waited > Duration::from_millis(1_200)).or(bare.filter(|_| waited >= bare_after)) {
             give_back(w.pid);
             return Ok(found(w.clone(), false));
         }
