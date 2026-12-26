@@ -58,7 +58,7 @@ fn key_code(name: &str) -> Option<u16> {
         "down" => 125,
         "up" => 126,
         "-" | "minus" => 27,
-        "=" | "equal" | "plus" => 24,
+        "=" | "equal" | "+" | "plus" => 24,
         "[" => 33,
         "]" => 30,
         ";" => 41,
@@ -76,6 +76,7 @@ fn key_code(name: &str) -> Option<u16> {
 pub fn chord(keys: &[String]) -> Result<Chord, String> {
     let mut flags = 0;
     let mut key = None;
+    let mut plus = false;
     for part in keys.iter().flat_map(|k| {
         if k.chars().count() > 1 { k.split('+').collect::<Vec<_>>() } else { vec![k.as_str()] }
     }) {
@@ -83,11 +84,16 @@ pub fn chord(keys: &[String]) -> Result<Chord, String> {
         if let Some(flag) = modifier(&name) {
             flags |= flag;
         } else {
+            plus |= matches!(name.as_str(), "+" | "plus");
             let code = key_code(&name).ok_or_else(|| format!("unknown key {part:?}"))?;
             if key.replace(code).is_some() {
                 return Err("a chord takes one key besides the modifiers".into());
             }
         }
+    }
+    // Apps call the shortcut Command and "=" by the name Command-Plus. Any other plus needs its Shift.
+    if plus && flags & COMMAND == 0 {
+        flags |= SHIFT;
     }
     key.map(|key| Chord { flags, key }).ok_or_else(|| "a chord needs a key besides the modifiers".into())
 }
@@ -175,6 +181,14 @@ mod tests {
         assert!(parse(&["cmd"]).is_err());
         assert!(parse(&["a", "b"]).is_err());
         assert!(parse(&["hyper"]).is_err());
+    }
+
+    #[test]
+    fn a_plus_is_command_plus_or_a_shifted_key() {
+        assert_eq!(parse(&["cmd", "+"]), Ok(Chord { flags: COMMAND, key: 24 }));
+        assert_eq!(parse(&["plus", "cmd"]), Ok(Chord { flags: COMMAND, key: 24 }));
+        assert_eq!(parse(&["+"]), Ok(Chord { flags: SHIFT, key: 24 }));
+        assert_eq!(parse(&["="]), Ok(Chord { flags: 0, key: 24 }));
     }
 
     #[test]
