@@ -18,7 +18,7 @@ use winhand_proto::protocol::{ErrorCode, RpcError};
 
 use super::ax::Ax;
 use super::cf::Cf;
-use super::engine::{Done, Target, fail, out_of_time, take_keyboard, typing_error, unconfirmed, wait_for};
+use super::engine::{Done, Target, fail, has_keyboard, out_of_time, take_keyboard, typing_error, unconfirmed, wait_for};
 use super::{input, screen};
 use crate::keys::{COMMAND, Chord, Typing};
 
@@ -61,6 +61,7 @@ pub fn kit(pid: i32) -> Kit {
 const RETURN: Chord = Chord { flags: 0, key: 36 };
 const TAB: Chord = Chord { flags: 0, key: 48 };
 const ESCAPE: Chord = Chord { flags: 0, key: 53 };
+const BACKSPACE: Chord = Chord { flags: 0, key: 51 };
 const FORWARD_DELETE: Chord = Chord { flags: 0, key: 117 };
 const F2: Chord = Chord { flags: 0, key: 120 };
 const PAGE_UP: Chord = Chord { flags: COMMAND, key: 116 };
@@ -139,6 +140,26 @@ impl Bar {
         value(&self.name_box)
     }
 
+    /// An open cell has buttons to accept and to cancel in place of the menu of functions.
+    fn closed(&self) -> bool {
+        self.functions().is_some()
+    }
+
+    /// Whether the Name Box still shows a text that was put there.
+    fn asks_for(&self, text: &str) -> bool {
+        let inside = || self.name_box.elements("AXChildren").unwrap_or_default();
+        value(&self.name_box) == text || inside().iter().any(|c| role(c) == "AXTextArea" && value(c) == text)
+    }
+
+    /// Whether the keyboard is in a field of another tool bar, such as the one to find text.
+    fn left(&self, t: &Target) -> bool {
+        t.app.element("AXFocusedUIElement").is_some_and(|el| {
+            el.flag("AXFocused") == Some(true)
+                && crate::keys::is_text_field(&role(&el))
+                && tool_bar(&el).is_some_and(|bar| bar != self.bar)
+        })
+    }
+
     /// The text of the Name Box or of the input line, when it has the keyboard instead of the sheet.
     fn field(&self) -> Option<Ax> {
         let name = self.name_box.elements("AXChildren").unwrap_or_default().into_iter().find(|c| role(c) == "AXTextArea");
@@ -149,9 +170,7 @@ impl Bar {
 /// Delete empties the cell with the cursor. The Mac's key of that name is the backspace of others, with which LibreOffice
 /// asks in a dialog what to delete. Inside an open cell and in a field it stays what it is.
 pub(super) fn delete_key(t: &Target, chord: Chord) -> Chord {
-    const BACKSPACE: Chord = Chord { flags: 0, key: 51 };
-    // An open cell has buttons to accept and to cancel in place of the menu of functions.
-    let closed = |bar: &Bar| bar.functions().is_some() && bar.field().is_none();
+    let closed = |bar: &Bar| bar.closed() && bar.field().is_none() && !bar.left(t);
     if chord == BACKSPACE && Bar::of(t).as_ref().is_some_and(closed) { FORWARD_DELETE } else { chord }
 }
 
@@ -170,7 +189,9 @@ fn write(t: &Target, text: &str) -> Done<()> {
 /// Put the cell cursor on a cell and see that it got there.
 fn go_to(t: &Target, cell: &Ax) -> Done<Option<Bar>> {
     let bar = Bar::of(t);
-    if bar.as_ref().is_some_and(|b| b.field().is_some()) {
+    // What was put into the Name Box and not confirmed is given up, or a later step would confirm it from this cell.
+    let asked = asked_for(t);
+    if bar.as_ref().is_some_and(|b| b.field().is_some() || asked.is_some_and(|text| b.asks_for(&text))) {
         take_keyboard(t)?;
         press(t, ESCAPE)?;
     }
@@ -181,6 +202,13 @@ fn go_to(t: &Target, cell: &Ax) -> Done<Option<Bar>> {
         Some(bar) => bar.cursor() == name,
         None => t.app.element("AXFocusedUIElement").as_ref() == Some(cell),
     };
+    if wait_for(400, there) {
+        return Ok(bar);
+    }
+    // A Name Box that is open for typing goes on showing what is typed there. Escape closes it, and does nothing in a sheet.
+    take_keyboard(t)?;
+    press(t, ESCAPE)?;
+    let _ = cell.set("AXFocused", &Cf::bool(true));
     if wait_for(400, there) {
         return Ok(bar);
     }
@@ -197,7 +225,7 @@ pub(super) fn click_cell(t: &Target, cell: &Ax, count: u8) -> Done<(&'static str
 }
 
 /// The menu command for the next or the previous sheet. LibreOffice 26.8 crashes about every tenth time it gets the keys for
-/// it while a program reads its controls (a DisposedException that nobody catches); the command did not in 200 times.
+/// it while a program reads its controls (a DisposedException that nobody catches); by the command it does so less often.
 /// It is told by its shortcut, since its name is translated: the two are the only ones with an empty character.
 fn sheet_command(t: &Target, next: bool) -> Option<Ax> {
     let wanted = if next { 12 } else { 13 };
@@ -211,6 +239,16 @@ fn sheet_command(t: &Target, next: bool) -> Option<Ax> {
     })
 }
 
+/// The tool bar that an element is in.
+fn tool_bar(el: &Ax) -> Option<Ax> {
+    std::iter::successors(el.element("AXParent"), |e| e.element("AXParent")).take(8).find(|e| role(e) == "AXToolbar")
+}
+
+/// Whether the window shows a spreadsheet. Its bar can be hidden, and tables in texts and dialogs have cells as well.
+pub(super) fn in_sheet(t: &Target) -> bool {
+    Bar::of(t).is_some() || !sheet_tabs(t).is_empty()
+}
+
 /// Go one sheet on, by the menu command or else by the keys.
 fn turn(t: &Target, command: Option<&Ax>, chord: Chord) -> Done<()> {
     let Some(item) = command else {
@@ -219,6 +257,10 @@ fn turn(t: &Target, command: Option<&Ax>, chord: Chord) -> Done<()> {
     };
     let selected = || sheet_tabs(t).iter().position(|tab| tab.flag("AXSelected") == Some(true));
     let old = selected();
+    // The command goes to the window of the app that has the keyboard, which can be another document.
+    if !has_keyboard(t) {
+        take_keyboard(t)?;
+    }
     release(t);
     item.perform("AXPress").map_err(|_| unconfirmed("the change of the sheet"))?;
     // Questions while the old sheet goes away make LibreOffice crash more often.
@@ -261,12 +303,17 @@ pub(super) fn sheet_keys(t: &Target, chord: Chord) -> Option<Done<()>> {
         PAGE_UP => false,
         _ => return None,
     };
+    // In a text document the same keys and the same shortcuts mean something else.
+    if sheet_tabs(t).is_empty() {
+        return None;
+    }
     let item = sheet_command(t, next)?;
     Some(turn(t, Some(&item), chord))
 }
 
 /// Show another sheet. Its tab takes no press, so the keys for the next and the previous sheet go there.
 pub(super) fn show_sheet(t: &Target, tab: &Ax) -> Done<(&'static str, String)> {
+    asked_for(t);
     let name = tab.text("AXTitle").unwrap_or_default();
     let tabs: Vec<Ax> = tab.element("AXParent").and_then(|p| p.elements("AXChildren").ok()).unwrap_or_default().into_iter().filter(is_sheet_tab).collect();
     let shown = |tab: &Ax| tab.flag("AXSelected") == Some(true);
@@ -286,16 +333,26 @@ pub(super) fn show_sheet(t: &Target, tab: &Ax) -> Done<(&'static str, String)> {
     Err(unconfirmed(&format!("that the sheet {name:?} shows")))
 }
 
+/// LibreOffice puts other quotation marks in place of the straight ones.
+fn plain(text: &str) -> String {
+    text.trim_end().replace(['\u{201c}', '\u{201d}', '\u{201e}'], "\"").replace(['\u{2018}', '\u{2019}'], "'")
+}
+
 /// Type into the cell that has the cursor. A word of the same column that begins alike is offered while one types, and
-/// Return would take it, so it is dropped.
-fn enter(t: &Target, bar: Option<&Bar>, text: &str) -> Done<()> {
+/// Return would take it, so it is dropped. `open`: the cell was open for editing, so the text is added to what it holds.
+fn enter(t: &Target, bar: Option<&Bar>, text: &str, open: bool) -> Done<()> {
+    let before = bar.map(|bar| value(&bar.line)).unwrap_or_default();
     write(t, text)?;
     let Some(bar) = bar else { return Ok(()) };
-    let first_line = text.trim_end();
-    if !wait_for(600, || value(&bar.line).trim_end().starts_with(first_line)) {
+    let typed = plain(text);
+    let arrived = || {
+        let now = value(&bar.line);
+        if open { now != before && plain(&now).contains(&typed) } else { plain(&now).starts_with(&typed) }
+    };
+    if !wait_for(600, arrived) {
         return Err(unconfirmed("the typed text"));
     }
-    if value(&bar.line).chars().count() > text.chars().count() {
+    if !open && value(&bar.line).chars().count() > text.chars().count() {
         press(t, FORWARD_DELETE)?;
         wait_for(300, || value(&bar.line).chars().count() <= text.chars().count());
     }
@@ -321,17 +378,25 @@ fn fill_in(t: &Target, cell: &Ax, text: &str) -> Done<String> {
     let name = cell.text("AXTitle").unwrap_or_default();
     let bar = go_to(t, cell)?;
     let held = bar.as_ref().map(|b| value(&b.line)).unwrap_or_default();
+    let before = value(cell);
     take_keyboard(t)?;
     if text.is_empty() {
         press(t, FORWARD_DELETE)?;
         return if wait_for(600, || value(cell).is_empty()) { Ok(format!("cleared {name}")) } else { Err(unconfirmed(&format!("that {name} is empty"))) };
     }
     let was = if held.starts_with('=') { format!("; it held the formula {held} before") } else { String::new() };
-    enter(t, bar.as_ref(), text)?;
+    // A cell that is left open would take the next step's keys as well.
+    let give_up = |e| {
+        let _ = press(t, ESCAPE);
+        e
+    };
+    enter(t, bar.as_ref(), text, false).map_err(give_up)?;
     press(t, RETURN)?;
     if text.starts_with('=') {
-        let old = value(cell);
-        wait_for(300, || value(cell) != old);
+        // A formula with a mistake stays open under a question about it.
+        if !wait_for(300, || value(cell) != before) && bar.as_ref().is_some_and(|b| !wait_for(300, || b.closed())) {
+            return Err(unconfirmed(&format!("that {name} took the formula; a dialog may ask about it")));
+        }
         return Ok(format!("set {name} to a formula, which shows {:?}{was}", value(cell)));
     }
     if wait_for(500, || shows(cell, text)) {
@@ -341,14 +406,17 @@ fn fill_in(t: &Target, cell: &Ax, text: &str) -> Done<String> {
     if held.starts_with('\'') && !text.starts_with('\'') {
         let quoted = format!("'{text}");
         let bar = go_to(t, cell)?;
-        enter(t, bar.as_ref(), &quoted)?;
+        enter(t, bar.as_ref(), &quoted, false).map_err(give_up)?;
         press(t, RETURN)?;
         if wait_for(500, || shows(cell, text)) {
             return Ok(format!("set {name}, as text like before{was}"));
         }
     }
     let now = value(cell);
-    if now.is_empty() || now == held {
+    // What a cell shows is rounded, so when that is the same as before, only its content tells whether it took the value.
+    let refused = now == before && text != held
+        && !go_to(t, cell).ok().flatten().is_some_and(|bar| wait_for(200, || value(&bar.line) != held));
+    if now.is_empty() || now == held || refused {
         return Err(unconfirmed(&format!("the value of {name}, which shows {now:?}")));
     }
     Ok(format!("set {name}, which shows it as {now:?}; a leading ' keeps it as written{was}"))
@@ -363,7 +431,7 @@ pub(super) fn type_text(t: &Target, cell: Option<&Ax>, text: &str, submit: bool)
     };
     take_keyboard(t)?;
     let Some(bar) = bar else { return Ok(None) };
-    if cell.is_none() && bar.field().is_some() {
+    if cell.is_none() && (bar.field().is_some() || bar.left(t)) {
         return Ok(None);
     }
     let cells = table(t).and_then(|t| t.elements("AXChildren").ok()).unwrap_or_default();
@@ -371,6 +439,8 @@ pub(super) fn type_text(t: &Target, cell: Option<&Ax>, text: &str, submit: bool)
     let whole = if submit { format!("{text}\n") } else { text.to_string() }.replace("\r\n", "\n");
     let mut done: Vec<String> = Vec::new();
     let mut rest = whole.as_str();
+    // A cell that was opened before is added to, up to the first Return or Tab.
+    let mut open = cell.is_none() && !bar.closed();
     while !rest.is_empty() {
         let end = rest.find(['\n', '\t']);
         let (part, key) = (&rest[..end.unwrap_or(rest.len())], end.map(|at| if rest[at..].starts_with('\t') { TAB } else { RETURN }));
@@ -379,13 +449,14 @@ pub(super) fn type_text(t: &Target, cell: Option<&Ax>, text: &str, submit: bool)
         // Only while the cell is closed does the line show what it holds, and typing takes its place.
         let into = if part.is_empty() { None } else { cell_named(&name) };
         if !part.is_empty() {
-            enter(t, Some(&bar), part)?;
+            enter(t, Some(&bar), part, open)?;
         }
         let Some(key) = key else {
             done.push(format!("{name}, which takes it with Return or Tab"));
             break;
         };
         press(t, key)?;
+        open = false;
         // The last row or column keeps the cursor.
         wait_for(300, || bar.cursor() != name);
         if part.is_empty() {
@@ -417,14 +488,20 @@ pub(super) fn submit(t: &Target) -> Done<()> {
     press(t, RETURN)
 }
 
-/// The window whose Name Box holds an address that `set` put there and that nobody has confirmed yet.
-static ASKED_FOR: Mutex<Option<u64>> = Mutex::new(None);
+/// The window whose Name Box holds an address that `set` put there and that nobody has confirmed yet, and the address.
+static ASKED_FOR: Mutex<Option<(u64, String)>> = Mutex::new(None);
+
+/// Take the address that waits in the Name Box of a window.
+fn asked_for(t: &Target) -> Option<String> {
+    ASKED_FOR.lock().unwrap_or_else(PoisonError::into_inner).take().filter(|(hwnd, _)| *hwnd == t.hwnd).map(|(_, text)| text)
+}
 
 /// An address was put into the Name Box, and something else than Return follows: it is meant for the cells there, so the
 /// cursor goes to them first. `confirms`: the step is what ends the entry.
 pub(super) fn go_where_asked(t: &Target, confirms: bool) -> Done<()> {
-    let asked = ASKED_FOR.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if asked == Some(t.hwnd) && !confirms {
+    let asked = asked_for(t);
+    // Once the box shows something else the cursor has moved on, and Return would put it one cell further.
+    if !confirms && asked.is_some_and(|text| Bar::of(t).is_some_and(|bar| bar.asks_for(&text))) {
         take_keyboard(t)?;
         press(t, RETURN)?;
         std::thread::sleep(Duration::from_millis(60));
@@ -432,19 +509,52 @@ pub(super) fn go_where_asked(t: &Target, confirms: bool) -> Done<()> {
     Ok(())
 }
 
+/// Whether the window is a document's and not a dialog.
+fn is_document(t: &Target) -> bool {
+    below(&t.root, 4, &|_, role| role == "AXToolbar").is_some()
+}
+
+/// Whether a field can be typed over. The text of a document cannot: to select all there means all of the document.
+pub(super) fn is_field(t: &Target, el: &Ax) -> bool {
+    Bar::of(t).is_some() || tool_bar(el).is_some() || !is_document(t)
+}
+
 /// Any other field takes no value from outside either; it is typed over as a person does it.
 pub(super) fn type_over(t: &Target, el: &Ax, text: &str) -> Done<()> {
+    asked_for(t);
     let inner = el.elements("AXChildren").unwrap_or_default().into_iter().find(|c| matches!(role(c).as_str(), "AXTextArea" | "AXTextField"));
     let field = inner.as_ref().unwrap_or(el);
+    let bar = Bar::of(t);
+    let document = is_document(t);
+    if text.is_empty() && value(field).is_empty() {
+        return Ok(());
+    }
     take_keyboard(t)?;
     let _ = field.set("AXFocused", &Cf::bool(true));
-    // The field does not say that it has the keyboard. If it has not, the text lands in a cell that is open for editing, and
-    // Escape below takes it back.
+    // The field of a sheet's window does not say that it has the keyboard. If it has not, the text lands in a cell that is
+    // open for editing, and Escape below takes it back. In a text document it would take the place of the whole text.
+    let has_it = || field.flag("AXFocused") == Some(true) || t.app.element("AXFocusedUIElement").is_some_and(|now| now == *field || now == *el);
+    if document && bar.is_none() && !wait_for(300, has_it) {
+        return fail(ErrorCode::FocusNotVerified, "the field did not take the keyboard; nothing was typed");
+    }
     press(t, SELECT_ALL)?;
-    if text.is_empty() { press(t, FORWARD_DELETE)? } else { write(t, text)? }
+    if !text.is_empty() {
+        write(t, text)?;
+    } else if document {
+        // Delete would empty every cell if the sheet had the keyboard. A space shows first where the keys go.
+        write(t, " ")?;
+        if !wait_for(600, || value(field) == " ") {
+            let _ = press(t, ESCAPE);
+            return Err(unconfirmed("that the field is empty"));
+        }
+        press(t, BACKSPACE)?;
+    } else {
+        press(t, FORWARD_DELETE)?;
+    }
     if wait_for(600, || value(field) == text) {
-        if Bar::of(t).is_some_and(|bar| bar.name_box == *el || bar.name_box.elements("AXChildren").is_ok_and(|c| c.contains(field))) {
-            *ASKED_FOR.lock().unwrap_or_else(PoisonError::into_inner) = Some(t.hwnd);
+        let named = |bar: &Bar| bar.name_box == *el || bar.name_box.elements("AXChildren").is_ok_and(|c| c.contains(field));
+        if !text.is_empty() && bar.as_ref().is_some_and(named) {
+            *ASKED_FOR.lock().unwrap_or_else(PoisonError::into_inner) = Some((t.hwnd, text.to_string()));
         }
         return Ok(());
     }

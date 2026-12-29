@@ -27,6 +27,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+What src/mac/office.rs knows of LibreOffice, among it how it tells the cell with the cursor and an open cell,
+goes to another sheet and keeps text as text, is partly based on Hush
+(https://github.com/OgnjenAdzic28/hush), Copyright (c) 2026 Ognjen Adzic and the Hush contributors, used under
+the MIT licence with the same terms as above.
+
 What the private window-server calls in src/mac/input.rs do was also learned from agent-desktop
 (https://github.com/vercel-labs/agent-desktop), licensed under the Apache License, Version 2.0. The
 text of that licence is in LICENSE-APACHE.
