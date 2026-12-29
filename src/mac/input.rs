@@ -176,9 +176,11 @@ pub fn to_front(window: u32) -> bool {
     };
     let mut id = 0;
     let mut serial = [0u32; 2];
-    unsafe {
+    let in_front = unsafe {
         owner(connection(), window, &raw mut id) == 0 && process(id, &raw mut serial) == 0 && set(&raw const serial, window, BY_USER) == 0
-    }
+    };
+    // The app is active now, but no window of it has the keyboard yet.
+    in_front && make_key(window, None)
 }
 
 /// Take back what `make_key` told an app in the background: it no longer believes that it is active.

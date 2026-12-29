@@ -1155,6 +1155,15 @@ impl Engine {
                     Some(el)
                 };
                 let combo = keys.join("+");
+                // The command for it can bring the browser to the front. A click into the field selects the address as well.
+                if chord == (keys::Chord { flags: keys::COMMAND, key: 37 })
+                    && office::kit(t.pid) == office::Kit::Chromium
+                    && screen::front_pid() != Some(t.pid)
+                    && let Some(field) = address_field(t)
+                {
+                    keys_to(t, &field)?;
+                    return Ok(("posted_click", format!("the cursor is in the address field, as after {combo}")));
+                }
                 // An app in the background ignores many shortcuts, but its menu command still works.
                 if chord.flags & keys::COMMAND != 0
                     && let Some(mut item) = menu_command(&t.app, chord)
@@ -1838,10 +1847,12 @@ fn click(t: &Target, spot: input::Spot, button: MouseButton, count: u8) -> Done<
     let at = spot.screen;
     let watch = Watch::new(t.pid);
     in_time()?;
-    // GTK takes the first click on a window that is not active as the wish to make it active, and does nothing else with it.
-    if office::kit(t.pid) == office::Kit::Gtk && t.window().is_some() && screen::front_pid() != Some(t.pid) && !has_keyboard(t) {
+    // GTK takes the first click on a window that is not active as the wish to bring the app to the front, and does nothing
+    // else with it.
+    let active = || t.app.flag("AXFrontmost") == Some(true) && has_keyboard(t);
+    if office::kit(t.pid) == office::Kit::Gtk && t.window().is_some() && screen::front_pid() != Some(t.pid) && !active() {
         make_key(t);
-        wait_for(300, || has_keyboard(t));
+        wait_for(300, active);
     }
     front_use(spot.pid);
     input::click(spot, button, count).map_err(|e| RpcError::new(ErrorCode::Unsupported, e))?;
@@ -2144,6 +2155,21 @@ fn only_field(el: &Ax) -> Option<Ax> {
     let mut found = Vec::new();
     collect(el, 4, &mut found);
     if found.len() == 1 { found.pop() } else { None }
+}
+
+/// The field for the address in a browser's own bar.
+fn address_field(t: &Target) -> Option<Ax> {
+    let mut queue: VecDeque<(Ax, u8)> = [(t.root.clone(), 0)].into();
+    while let Some((el, depth)) = queue.pop_front() {
+        for child in el.elements("AXChildren").unwrap_or_default() {
+            match child.text("AXRole").as_deref() {
+                Some("AXTextField") if !in_page(&child) => return Some(child),
+                Some("AXGroup" | "AXToolbar" | "AXSplitGroup") if depth < 9 && !in_page(&child) => queue.push_back((child, depth + 1)),
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 /// A press on a cell or a sheet's tab in LibreOffice. None: a press like any other.
