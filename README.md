@@ -54,6 +54,9 @@ A name that does not exist gets an error with the names that do: `"code":"not_fo
 - Pressing, typing, setting fields and sliders, choosing from lists, scrolling and sending shortcuts to windows in the background.
 - Dragging something to another place in the same window: a row of a list, a slider, a shape in a drawing. A row that is dropped on another row of its list takes the place of that row.
 - Running menu bar commands by their path, such as File > New, without opening the menu. This also works in an app that has no window open.
+- Filling LibreOffice sheets: `set_value` on a cell by its address, or text with Tab and Return. It reads the cell back, and says so when the cell shows something else than what was typed.
+- Typing and clicking in GTK apps such as GnuCash. They name no controls, so the agent works by picture there.
+- Opening addresses in Chrome and other Chromium browsers without bringing them to the front.
 - Reading typed text and the values it set in fields, boxes and sliders back before it reports success, where the app tells them. When it cannot tell what happened, it says so.
 - Pictures of a single window as JPEG or PNG, for what has no controls.
 
@@ -67,6 +70,8 @@ A name that does not exist gets an error with the names that do: `"code":"not_fo
 - Open and save panels belong to another process. Their fields and buttons work, but keys such as Escape do not reach them.
 - A drag stays inside one window. Dropped on a row by its name, a row of a list always goes above or below that row; to put a file into a folder of the list, name the folder's place as a point. macOS itself carries what is dragged out of a list, and may not drop it where another window covers the place. Then the answer says that it was not dropped. The answer to other drags says only that the drag was sent, so read the window after it.
 - An option of a pop-up button in the background is chosen by typing its first word. If another option starts with the same word, that one can be chosen for a moment before machand opens the list and picks the right one. An app that acts on each choice at once then acts on both.
+- LibreOffice 26.8 can crash when its sheet is changed while a program works in it, whichever program that is. Read all sheets before typing into the first, and save before changing the sheet.
+- A new tab in a Chromium browser brings the browser to the front for about a tenth of a second. machand then gives the window and the keyboard back.
 - Menu bar items that macOS hides behind its overflow button are not readable.
 - Rows that are scrolled out of sight are left out of a reading. Ask with `"include_offscreen":true` for all of them.
 - `observe` stops after `max_nodes` controls (600, or up to 5000 if you ask for them) and `find` after 5000. Then the answer has `"truncated":true`, and what it does not name may still be in the window.
