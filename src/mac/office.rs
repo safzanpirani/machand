@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use winhand_proto::protocol::{ErrorCode, RpcError};
@@ -416,6 +417,21 @@ pub(super) fn submit(t: &Target) -> Done<()> {
     press(t, RETURN)
 }
 
+/// The window whose Name Box holds an address that `set` put there and that nobody has confirmed yet.
+static ASKED_FOR: Mutex<Option<u64>> = Mutex::new(None);
+
+/// An address was put into the Name Box, and something else than Return follows: it is meant for the cells there, so the
+/// cursor goes to them first. `confirms`: the step is what ends the entry.
+pub(super) fn go_where_asked(t: &Target, confirms: bool) -> Done<()> {
+    let asked = ASKED_FOR.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if asked == Some(t.hwnd) && !confirms {
+        take_keyboard(t)?;
+        press(t, RETURN)?;
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    Ok(())
+}
+
 /// Any other field takes no value from outside either; it is typed over as a person does it.
 pub(super) fn type_over(t: &Target, el: &Ax, text: &str) -> Done<()> {
     let inner = el.elements("AXChildren").unwrap_or_default().into_iter().find(|c| matches!(role(c).as_str(), "AXTextArea" | "AXTextField"));
@@ -427,6 +443,9 @@ pub(super) fn type_over(t: &Target, el: &Ax, text: &str) -> Done<()> {
     press(t, SELECT_ALL)?;
     if text.is_empty() { press(t, FORWARD_DELETE)? } else { write(t, text)? }
     if wait_for(600, || value(field) == text) {
+        if Bar::of(t).is_some_and(|bar| bar.name_box == *el || bar.name_box.elements("AXChildren").is_ok_and(|c| c.contains(field))) {
+            *ASKED_FOR.lock().unwrap_or_else(PoisonError::into_inner) = Some(t.hwnd);
+        }
         return Ok(());
     }
     let _ = press(t, ESCAPE);

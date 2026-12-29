@@ -1080,6 +1080,7 @@ impl Engine {
                 }
                 let done = set_value(t, &el, &node, value)?;
                 if *submit && office::kit(t.pid) == office::Kit::Office {
+                    office::go_where_asked(t, true)?;
                     office::submit(t)?;
                 } else if *submit {
                     submit_field(t, &el)?;
@@ -1091,6 +1092,7 @@ impl Engine {
                     return fail(ErrorCode::InvalidRequest, "nothing to type");
                 }
                 if office::kit(t.pid) == office::Kit::Office {
+                    office::go_where_asked(t, false)?;
                     let cell = if no_element { None } else { Some(self.locate(t, &req.target)?.0) };
                     let submit = matches!(req.kind, ActionKind::PasteText { submit: true, .. });
                     if cell.as_ref().is_none_or(office::is_cell)
@@ -1142,6 +1144,8 @@ impl Engine {
             ActionKind::Hotkey { keys } => {
                 let mut chord = keys::chord(keys).map_err(|e| RpcError::new(ErrorCode::InvalidRequest, e))?;
                 if office::kit(t.pid) == office::Kit::Office {
+                    // Return, Tab and Escape.
+                    office::go_where_asked(t, matches!(chord.key, 36 | 48 | 53))?;
                     chord = office::delete_key(t, chord);
                     if let Some(done) = office::sheet_keys(t, chord) {
                         return done.map(|()| ("ax_menu", format!("sent {} to {}", keys.join("+"), t.name)));
