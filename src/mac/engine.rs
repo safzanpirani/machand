@@ -2,7 +2,7 @@
 
 use super::ax::{Ax, AxFailure, CGPoint, Fields, Watcher};
 use super::cf::Cf;
-use super::{input, keyboard, order, screen};
+use super::{input, keyboard, office, order, screen};
 use crate::ending::{End, one_meant};
 use crate::{front, keys};
 use crate::roles::{self, Press, common_role, opens_menu, press_of};
@@ -32,9 +32,9 @@ const BROWSERS: [&str; 12] = [
     "Helium", "Google Chrome Canary", "Google Chrome Beta", "Google Chrome Dev", "Google Chrome for Testing",
 ];
 
-type Done<T> = Result<T, RpcError>;
+pub(super) type Done<T> = Result<T, RpcError>;
 
-fn fail<T>(code: ErrorCode, message: impl Into<String>) -> Done<T> {
+pub(super) fn fail<T>(code: ErrorCode, message: impl Into<String>) -> Done<T> {
     Err(RpcError::new(code, message))
 }
 
@@ -48,18 +48,18 @@ fn read_error(e: AxFailure) -> RpcError {
 }
 
 /// A window (or menu bar item) and the elements that lead into it.
-struct Target {
-    hwnd: u64,
-    pid: i32,
-    app: Ax,
-    root: Ax,
+pub(super) struct Target {
+    pub(super) hwnd: u64,
+    pub(super) pid: i32,
+    pub(super) app: Ax,
+    pub(super) root: Ax,
     name: String,
     title: String,
     rect: Rect,
 }
 
 impl Target {
-    fn window(&self) -> Option<u32> {
+    pub(super) fn window(&self) -> Option<u32> {
         u32::try_from(self.hwnd).ok()
     }
 
@@ -284,7 +284,10 @@ pub fn front_look() -> Option<bool> {
         f.since = Instant::now();
         if let Some(back) = back {
             f.given += 1;
-            return Some(screen::activate(back) && wait_for(300, || screen::front_pid() == Some(back)));
+            let there = || screen::front_pid() == Some(back);
+            let window = screen::windows(false).into_iter().find(|w| w.pid == back && w.ordinary());
+            let quick = window.is_some_and(|w| input::to_front(w.id)) && wait_for(150, there);
+            return Some(quick || screen::activate(back) && wait_for(300, there));
         }
         let by_itself = now != f.person && now.is_some_and(|p| f.used.contains(&p)) && !person && !asks_focus;
         // Whatever is in front now and stays there is the person's app from here on.
@@ -964,6 +967,9 @@ impl Engine {
                     };
                 }
                 let (el, node) = self.locate(t, &req.target)?;
+                if let Some(done) = office_press(t, &el, 1) {
+                    return done;
+                }
                 match press(t, &el, &node.role, &format!("{:?}", node.name)) {
                     Err(e) if e.code == ErrorCode::Unsupported => {
                         click_on(t, &el, None, MouseButton::Left, 1)
@@ -984,18 +990,32 @@ impl Engine {
             }
             ActionKind::Select => {
                 let (el, node) = outer(t, self.locate(t, &req.target)?, &["AXRow"])?;
+                if let Some(done) = office_press(t, &el, 1) {
+                    return done;
+                }
                 select(&el).map_err(|e| act_error(e, &node))?;
                 Ok(("ax_select", format!("selected {:?}", node.name)))
             }
             ActionKind::Click { button, count } => match req.target {
                 ElementTarget::Point { x, y, expect_frame } => {
-                    click(t, t.spot(self.point(t, x, y, expect_frame)?)?, *button, *count)
+                    let at = self.point(t, x, y, expect_frame)?;
+                    if office::kit(t.pid) == office::Kit::Office {
+                        return self.office_click(t, at, *button, *count);
+                    }
+                    click(t, t.spot(at)?, *button, *count)
                 }
                 _ => {
                     let (el, _) = self.locate(t, &req.target)?;
+                    if *button == MouseButton::Left && let Some(done) = office_press(t, &el, *count) {
+                        return done;
+                    }
                     click_on(t, &el, None, *button, *count)
                 }
             },
+            ActionKind::Drag { .. } if office::kit(t.pid) == office::Kit::Office => {
+                Err(RpcError::new(ErrorCode::Unsupported, "LibreOffice takes a drag only from the real pointer; nothing was done")
+                    .hint("to select cells, set the Name Box to a range such as A1:C5 and press Return"))
+            }
             ActionKind::Drag { to } => {
                 // What is picked up is looked at last: finding the other end may read the whole window, and lists use
                 // their rows again for other items.
@@ -1053,9 +1073,15 @@ impl Engine {
                 set_range(t, &el, &node, *value)
             }
             ActionKind::SetValue { value, submit } => {
-                let (el, node) = outer(t, self.locate(t, &req.target)?, &["AXComboBox"])?;
+                let (el, node) = self.locate(t, &req.target)?;
+                let (el, node) = outer(t, (only_field(&el).unwrap_or(el), node), &["AXComboBox"])?;
+                if office::kit(t.pid) == office::Kit::Office && office::is_cell(&el) {
+                    return Ok(("posted_keys", office::fill(t, &el, value)?));
+                }
                 let done = set_value(t, &el, &node, value)?;
-                if *submit {
+                if *submit && office::kit(t.pid) == office::Kit::Office {
+                    office::submit(t)?;
+                } else if *submit {
                     submit_field(t, &el)?;
                 }
                 Ok(("ax_value", format!("{done}{}", if *submit { " and pressed Return" } else { "" })))
@@ -1063,6 +1089,19 @@ impl Engine {
             ActionKind::TypeText { text } | ActionKind::PasteText { text, .. } => {
                 if text.is_empty() {
                     return fail(ErrorCode::InvalidRequest, "nothing to type");
+                }
+                if office::kit(t.pid) == office::Kit::Office {
+                    let cell = if no_element { None } else { Some(self.locate(t, &req.target)?.0) };
+                    let submit = matches!(req.kind, ActionKind::PasteText { submit: true, .. });
+                    if cell.as_ref().is_none_or(office::is_cell)
+                        && let Some(done) = office::type_text(t, cell.as_ref(), text, submit)?
+                    {
+                        return Ok(("posted_keys", done));
+                    }
+                }
+                if no_element && office::kit(t.pid) == office::Kit::Gtk {
+                    office::type_blind(t, text, matches!(req.kind, ActionKind::PasteText { submit: true, .. }))?;
+                    return Ok(("posted_keys", format!("typed {} chars; {} names no controls, so look at a picture of it", text.chars().count(), t.name)));
                 }
                 let (mut el, what) = if no_element {
                     take_keyboard(t)?;
@@ -1074,6 +1113,13 @@ impl Engine {
                         wait_for(600, || {
                             el = focused();
                             !el.as_ref().is_some_and(in_list)
+                        });
+                    }
+                    // A browser that is not active has a window for the keyboard, and in it no field.
+                    if el.is_none() && t.window().is_some() && screen::front_pid() != Some(t.pid) && make_key(t) {
+                        wait_for(300, || {
+                            el = focused();
+                            el.is_some()
                         });
                     }
                     let el = el.ok_or_else(|| {
@@ -1094,7 +1140,13 @@ impl Engine {
                 Ok((tier, format!("typed {} chars into {what}", text.chars().count())))
             }
             ActionKind::Hotkey { keys } => {
-                let chord = keys::chord(keys).map_err(|e| RpcError::new(ErrorCode::InvalidRequest, e))?;
+                let mut chord = keys::chord(keys).map_err(|e| RpcError::new(ErrorCode::InvalidRequest, e))?;
+                if office::kit(t.pid) == office::Kit::Office {
+                    chord = office::delete_key(t, chord);
+                    if let Some(done) = office::sheet_keys(t, chord) {
+                        return done.map(|()| ("ax_menu", format!("sent {} to {}", keys.join("+"), t.name)));
+                    }
+                }
                 let field = if no_element {
                     None
                 } else {
@@ -1116,6 +1168,15 @@ impl Engine {
                     }
                     if field.is_some() {
                         keyboard_pid(t, field.as_ref())?;
+                    }
+                    // A browser comes to the front to put the cursor into its address field, unless it takes itself for active.
+                    if office::kit(t.pid) == office::Kit::Chromium
+                        && t.window().is_some()
+                        && screen::front_pid() != Some(t.pid)
+                        && t.app.flag("AXFrontmost") != Some(true)
+                    {
+                        make_key(t);
+                        wait_for(150, || t.app.flag("AXFrontmost") == Some(true));
                     }
                     let (tier, done) = press(t, &item, "MenuItem", &format!("menu command {name:?} ({combo})"))?;
                     return Ok((tier, done));
@@ -1180,6 +1241,22 @@ impl Engine {
             return fail(ErrorCode::OutOfBounds, format!("({x}, {y}) is outside the window"));
         }
         Ok(at)
+    }
+
+    /// LibreOffice takes a posted click at the real pointer, so what is at the point is pressed instead.
+    fn office_click(&self, t: &Target, at: Point, button: MouseButton, count: u8) -> Done<(&'static str, String)> {
+        let el = t.app.at(f64::from(at.x), f64::from(at.y));
+        if button == MouseButton::Left && let Some(done) = el.and_then(|el| office_press(t, &el, count)) {
+            return done;
+        }
+        let pressed = if button == MouseButton::Left { self.press_at(t, at) } else { fail(ErrorCode::Unsupported, "no right click") };
+        match pressed {
+            Err(e) if e.code == ErrorCode::Unsupported => {
+                Err(RpcError::new(ErrorCode::Unsupported, "LibreOffice takes a click at a point only from the real pointer; nothing was done")
+                    .hint("name the cell or control, or use a menu command or a key"))
+            }
+            done => done,
+        }
     }
 
     /// Press the control the app itself reports at a point. Other apps' windows do not matter.
@@ -1420,6 +1497,14 @@ fn label(role: &str, f: &Fields) -> String {
 fn node_of(el: &Ax, f: Fields, index: usize, depth: u16, offscreen: bool, leaf: bool, probes: &mut u32) -> UiNode {
     let role = common_role(&f.role, &f.subrole);
     let mut name = label(&role, &f);
+    // LibreOffice names its boxes by what is in them, so the Name Box would have the name of the current cell.
+    if matches!(f.role.as_str(), "AXComboBox" | "AXTextArea")
+        && !name.is_empty()
+        && f.value.as_ref().and_then(Cf::as_string).as_ref() == Some(&name)
+        && el.pid().is_some_and(|pid| office::kit(pid) == office::Kit::Office)
+    {
+        name.clear();
+    }
     let raw = f.value.as_ref();
     let class_name = roles::field_class(&role, &f.role, f.judged.then_some(f.subrole.as_str()));
     let on = raw.and_then(toggle_value);
@@ -1753,6 +1838,11 @@ fn click(t: &Target, spot: input::Spot, button: MouseButton, count: u8) -> Done<
     let at = spot.screen;
     let watch = Watch::new(t.pid);
     in_time()?;
+    // GTK takes the first click on a window that is not active as the wish to make it active, and does nothing else with it.
+    if office::kit(t.pid) == office::Kit::Gtk && t.window().is_some() && screen::front_pid() != Some(t.pid) && !has_keyboard(t) {
+        make_key(t);
+        wait_for(300, || has_keyboard(t));
+    }
     front_use(spot.pid);
     input::click(spot, button, count).map_err(|e| RpcError::new(ErrorCode::Unsupported, e))?;
     Ok((
@@ -1897,7 +1987,7 @@ fn drag(t: &Target, from: &DragEnd, to: &DragEnd) -> Done<(&'static str, String)
 
 // ── text ────────────────────────────────────────────────────────────────────────────────────
 
-fn wait_for(limit_ms: u64, mut ready: impl FnMut() -> bool) -> bool {
+pub(super) fn wait_for(limit_ms: u64, mut ready: impl FnMut() -> bool) -> bool {
     let until = Instant::now() + Duration::from_millis(limit_ms);
     loop {
         if ready() {
@@ -1910,7 +2000,7 @@ fn wait_for(limit_ms: u64, mut ready: impl FnMut() -> bool) -> bool {
     }
 }
 
-fn unconfirmed(what: &str) -> RpcError {
+pub(super) fn unconfirmed(what: &str) -> RpcError {
     RpcError::new(ErrorCode::Timeout, format!("could not confirm {what}; read the field before trying again")).retryable(false)
 }
 
@@ -2037,6 +2127,36 @@ fn confirm_typed(el: &Ax, old: &str, text: &str) -> Done<()> {
         .hint("the field may allow no more; read it before typing the rest"))
 }
 
+/// The one text field inside a named group, which is what a name such as "Name Box" means.
+fn only_field(el: &Ax) -> Option<Ax> {
+    fn collect(el: &Ax, depth: u8, found: &mut Vec<Ax>) {
+        for child in el.elements("AXChildren").unwrap_or_default().into_iter().take(20) {
+            match child.text("AXRole").as_deref() {
+                Some(role) if keys::is_text_field(role) => found.push(child),
+                Some("AXGroup") if depth > 0 => collect(&child, depth - 1, found),
+                _ => {}
+            }
+        }
+    }
+    if el.text("AXRole").as_deref() != Some("AXGroup") {
+        return None;
+    }
+    let mut found = Vec::new();
+    collect(el, 4, &mut found);
+    if found.len() == 1 { found.pop() } else { None }
+}
+
+/// A press on a cell or a sheet's tab in LibreOffice. None: a press like any other.
+fn office_press(t: &Target, el: &Ax, count: u8) -> Option<Done<(&'static str, String)>> {
+    if office::kit(t.pid) != office::Kit::Office {
+        return None;
+    }
+    if office::is_cell(el) {
+        return Some(office::click_cell(t, el, count));
+    }
+    office::is_sheet_tab(el).then(|| office::show_sheet(t, el))
+}
+
 fn toggle_value(value: &Cf) -> Option<i64> {
     value.as_i64().or_else(|| value.as_bool().map(i64::from))
 }
@@ -2079,6 +2199,10 @@ fn set_value(t: &Target, el: &Ax, node: &UiNode, value: &str) -> Done<String> {
             None if node.role == "Spinner" => {}
             None => return fail(ErrorCode::InvalidRequest, format!("{} {name} takes a plain number, not {value:?}", node.role)),
         }
+    }
+    if office::kit(t.pid) == office::Kit::Office && keys::is_text_field(&el.text("AXRole").unwrap_or_default()) {
+        office::type_over(t, el, value)?;
+        return Ok(format!("typed over {name}"));
     }
     if !el.settable("AXValue") {
         return Err(RpcError::new(ErrorCode::Unsupported, format!("{} {name} takes no value", node.role))
@@ -2327,17 +2451,29 @@ fn is_window(t: &Target, window: &Ax) -> bool {
 }
 
 /// Make the window the one that gets keys inside its app, without bringing the app forward.
-fn take_keyboard(t: &Target) -> Done<()> {
-    if has_keyboard(t) || (t.window().is_some() && screen::front_pid() != Some(t.pid)
-        && make_key(t) && wait_for(300, || has_keyboard(t))) {
+pub(super) fn take_keyboard(t: &Target) -> Done<()> {
+    let behind = t.window().is_some() && screen::front_pid() != Some(t.pid);
+    // These name a window that has the keyboard and still drop every key as long as they are not active.
+    let deaf = behind && t.app.flag("AXFrontmost") != Some(true) && matches!(office::kit(t.pid), office::Kit::Office | office::Kit::Gtk);
+    if !deaf && has_keyboard(t) || behind && make_key(t) && wait_for(300, || has_keyboard(t)) {
         return Ok(());
     }
-    fail(ErrorCode::FocusNotVerified, "the requested window does not have the keyboard in this app")
+    let other = t.app.element("AXFocusedWindow").filter(|w| !is_window(t, w)).and_then(|w| w.text("AXTitle")).filter(|w| !w.is_empty());
+    fail(ErrorCode::FocusNotVerified, match other {
+        Some(other) => format!("the requested window does not have the keyboard in this app; its window {other:?} has it and may want an answer first"),
+        None => "the requested window does not have the keyboard in this app".into(),
+    })
 }
 
 fn make_key(t: &Target) -> bool {
     let before = t.app.element("AXFocusedWindow").and_then(|w| w.window_id());
-    u32::try_from(t.hwnd).is_ok_and(|window| input::make_key(window, before))
+    let Ok(window) = u32::try_from(t.hwnd) else { return false };
+    // When a dialog closed, an app in the background can count itself as active and have no window with the keyboard. It
+    // gives it to one only when it becomes active, so it stops being so first.
+    if before.is_none() && t.app.flag("AXFrontmost") == Some(true) && screen::front_pid() != Some(t.pid) {
+        input::resign_key(window);
+    }
+    input::make_key(window, before)
 }
 
 /// Give a control the keys of its window. In the background the window becomes its app's key window
@@ -2350,7 +2486,11 @@ fn keys_to(t: &Target, el: &Ax) -> Done<()> {
             return Ok(());
         }
         if make_key(t) {
-            let _ = el.set("AXFocused", &Cf::bool(true));
+            // A browser brings itself to the front when its address field is given the focus, but not for a click into it.
+            let own_field = office::kit(t.pid) == office::Kit::Chromium && keys::is_text_field(&el.text("AXRole").unwrap_or_default()) && !in_page(el);
+            if !own_field || click_on(t, el, None, MouseButton::Left, 1).is_err() {
+                let _ = el.set("AXFocused", &Cf::bool(true));
+            }
             let done = wait_for(300, ready);
             front_look();
             if done {
@@ -2392,11 +2532,11 @@ fn follow_tab(t: &Target, here: &Ax, editor: Option<&str>) -> Done<Ax> {
     Ok(next)
 }
 
-fn typing_error(e: String) -> RpcError {
+pub(super) fn typing_error(e: String) -> RpcError {
     RpcError::new(if out_of_time() { ErrorCode::Timeout } else { ErrorCode::Internal }, e).retryable(false)
 }
 
-fn out_of_time() -> bool {
+pub(super) fn out_of_time() -> bool {
     FRONT.with_borrow(|f| f.as_ref().is_some_and(|f| Instant::now() >= f.deadline))
 }
 

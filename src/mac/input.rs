@@ -66,6 +66,7 @@ type WindowOwner = unsafe extern "C" fn(u32, u32, *mut u32) -> i32;
 type ConnectionProcess = unsafe extern "C" fn(u32, *mut [u32; 2]) -> i32;
 type TakeKeyboard = unsafe extern "C" fn(u32, u32, *mut i32) -> i32;
 type GiveKeyboard = unsafe extern "C" fn(i32) -> i32;
+type SetFront = unsafe extern "C" fn(*const [u32; 2], u32, u32) -> i32;
 type PostRecord = unsafe extern "C" fn(*const [u32; 2], *const u8) -> i32;
 
 /// Private window-server calls: how an event names its window, how a web-based app comes to accept
@@ -82,6 +83,7 @@ struct Sky {
     post_record: Option<PostRecord>,
     take_keyboard: Option<TakeKeyboard>,
     give_keyboard: Option<GiveKeyboard>,
+    set_front: Option<SetFront>,
 }
 
 fn sky() -> &'static Sky {
@@ -106,6 +108,7 @@ fn sky() -> &'static Sky {
             post_record: call!(c"SLPSPostEventRecordTo", PostRecord),
             take_keyboard: call!(c"SLPSStealKeyFocusReturningID", TakeKeyboard),
             give_keyboard: call!(c"SLPSReleaseKeyFocusWithID", GiveKeyboard),
+            set_front: call!(c"_SLPSSetFrontProcessWithOptions", SetFront),
         }
     })
 }
@@ -150,6 +153,53 @@ fn authenticate(pid: i32, event: &Cf) {
     });
 }
 
+/// The record that tells an app that it became active (1) or inactive (2) with a window.
+fn activity(window: u32, state: u8) -> [u8; 0xF8] {
+    let mut r = [0u8; 0xF8];
+    r[0x04] = 0xF8;
+    r[0x08] = 13;
+    r[0x3C..0x40].copy_from_slice(&window.to_le_bytes());
+    r[0x8A] = state;
+    r
+}
+
+/// Bring the app of a window to the front, and of its windows this one. AppKit's call for it waits up to a second for the
+/// app in front to agree.
+pub fn to_front(window: u32) -> bool {
+    /// As when the person asked for it.
+    const BY_USER: u32 = 0x200;
+    let sky = sky();
+    let (Some(connection), Some(owner), Some(process), Some(set)) =
+        (sky.connection, sky.window_owner, sky.connection_process, sky.set_front)
+    else {
+        return false;
+    };
+    let mut id = 0;
+    let mut serial = [0u32; 2];
+    unsafe {
+        owner(connection(), window, &raw mut id) == 0 && process(id, &raw mut serial) == 0 && set(&raw const serial, window, BY_USER) == 0
+    }
+}
+
+/// Take back what `make_key` told an app in the background: it no longer believes that it is active.
+pub fn resign_key(window: u32) -> bool {
+    let sky = sky();
+    let (Some(connection), Some(owner), Some(process), Some(send)) =
+        (sky.connection, sky.window_owner, sky.connection_process, sky.post_record)
+    else {
+        return false;
+    };
+    let mut id = 0;
+    let mut serial = [0u32; 2];
+    let sent = unsafe {
+        owner(connection(), window, &raw mut id) == 0
+            && process(id, &raw mut serial) == 0
+            && send(&raw const serial, activity(window, 2).as_ptr()) == 0
+    };
+    pause(40);
+    sent
+}
+
 /// Give a window the keyboard inside its own app. The app the person is using stays in front.
 /// The caller checks whether the app took it.
 pub fn make_key(window: u32, before: Option<u32>) -> bool {
@@ -174,16 +224,11 @@ pub fn make_key(window: u32, before: Option<u32>) -> bool {
         r
     };
     let post = |r: &[u8; 0xF8]| unsafe { send(&raw const serial, r.as_ptr()) } == 0;
-    // Kind 13 tells an app it became active (1) or inactive (2) with this window.
     if let Some(before) = before.filter(|b| *b != window) {
-        let mut leave = record(13, before);
-        leave[0x8A] = 2;
-        post(&leave);
+        post(&activity(before, 2));
         pause(40);
     }
-    let mut enter = record(13, window);
-    enter[0x8A] = 1;
-    let mut sent = post(&enter);
+    let mut sent = post(&activity(window, 1));
     pause(40);
     // A press and release that only make the window key.
     for kind in [1, 2] {

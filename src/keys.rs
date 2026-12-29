@@ -51,12 +51,12 @@ fn key_code(name: &str) -> Option<u16> {
         "del" | "forwarddelete" => 117,
         "home" => 115,
         "end" => 119,
-        "pageup" => 116,
-        "pagedown" => 121,
-        "left" => 123,
-        "right" => 124,
-        "down" => 125,
-        "up" => 126,
+        "pageup" | "pgup" | "prior" => 116,
+        "pagedown" | "pgdn" | "pgdown" | "next" => 121,
+        "left" | "arrowleft" | "leftarrow" => 123,
+        "right" | "arrowright" | "rightarrow" => 124,
+        "down" | "arrowdown" | "downarrow" => 125,
+        "up" | "arrowup" | "uparrow" => 126,
         "-" | "minus" => 27,
         "=" | "equal" | "+" | "plus" => 24,
         "[" => 33,
@@ -68,6 +68,33 @@ fn key_code(name: &str) -> Option<u16> {
         "/" | "slash" => 44,
         "\\" => 42,
         "`" => 50,
+        _ => return None,
+    })
+}
+
+/// The key that types a character together with Shift, on the ANSI positions as above.
+fn shifted(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "!" => "1",
+        "@" => "2",
+        "#" => "3",
+        "$" => "4",
+        "%" => "5",
+        "^" => "6",
+        "&" => "7",
+        "*" | "asterisk" => "8",
+        "(" => "9",
+        ")" => "0",
+        "_" | "underscore" => "-",
+        "{" => "[",
+        "}" => "]",
+        ":" | "colon" => ";",
+        "\"" => "'",
+        "<" => ",",
+        ">" => ".",
+        "?" | "question" => "/",
+        "|" => "\\",
+        "~" => "`",
         _ => return None,
     })
 }
@@ -85,7 +112,14 @@ pub fn chord(keys: &[String]) -> Result<Chord, String> {
             flags |= flag;
         } else {
             plus |= matches!(name.as_str(), "+" | "plus");
-            let code = key_code(&name).ok_or_else(|| format!("unknown key {part:?}"))?;
+            let base = shifted(&name);
+            if base.is_some() {
+                flags |= SHIFT;
+            }
+            // Agents also write the names of other systems: Page_Down, Forward-Delete, arrow_left.
+            let code = key_code(base.unwrap_or(&name))
+                .or_else(|| key_code(&name.replace(['_', '-', ' '], "")))
+                .ok_or_else(|| format!("unknown key {part:?}"))?;
             if key.replace(code).is_some() {
                 return Err("a chord takes one key besides the modifiers".into());
             }
@@ -237,6 +271,11 @@ mod tests {
     fn chords_parse_in_both_spellings() {
         assert_eq!(parse(&["cmd", "shift", "s"]), Ok(Chord { flags: COMMAND | SHIFT, key: 1 }));
         assert_eq!(parse(&["ctrl+f5"]), Ok(Chord { flags: CONTROL, key: 96 }));
+        assert_eq!(parse(&["cmd+Page_Down"]), Ok(Chord { flags: COMMAND, key: 121 }));
+        assert_eq!(parse(&["Prior"]), Ok(Chord { flags: 0, key: 116 }));
+        assert_eq!(parse(&["asterisk"]), Ok(Chord { flags: SHIFT, key: 28 }));
+        assert_eq!(parse(&["?"]), Ok(Chord { flags: SHIFT, key: 44 }));
+        assert_eq!(parse(&["-"]), Ok(Chord { flags: 0, key: 27 }));
         assert_eq!(parse(&["Return"]), Ok(Chord { flags: 0, key: 36 }));
         assert!(parse(&["cmd"]).is_err());
         assert!(parse(&["a", "b"]).is_err());

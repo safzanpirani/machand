@@ -308,6 +308,16 @@ pub fn bundle_url(pid: i32) -> Option<Cf> {
     })
 }
 
+/// The folder of the app a process runs from.
+pub fn bundle_path(pid: i32) -> Option<std::path::PathBuf> {
+    autoreleasepool(|_| unsafe {
+        let app: Option<Retained<AnyObject>> = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+        let url: Option<Retained<AnyObject>> = msg_send![&*app?, bundleURL];
+        let path: Option<Retained<AnyObject>> = msg_send![&*url?, path];
+        Cf::borrowed(Retained::as_ptr(&path?).cast())?.as_string().map(Into::into)
+    })
+}
+
 /// The file name of the app a process runs from, such as "Safari.app". Unlike the name of the process it is not translated.
 pub fn bundle_name(pid: i32) -> Option<String> {
     autoreleasepool(|_| unsafe {
