@@ -220,6 +220,11 @@ pub fn layout_table(keys: impl IntoIterator<Item = (Chord, char)>) -> HashMap<ch
     table
 }
 
+/// The letters that name an option in a closed list: up to its first space, because a space opens the list.
+pub fn first_word(option: &str) -> &str {
+    option.split_whitespace().next().unwrap_or("")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

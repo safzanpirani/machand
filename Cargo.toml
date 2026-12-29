@@ -1,6 +1,6 @@
 [package]
 name = "machand"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -10,7 +10,7 @@ description = "Mac computer-use daemon for agents: reads and drives app windows 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The request format, element ledger, diffs and listings, shared with the Windows daemon.
-winhand-proto = { git = "https://github.com/safzanpirani/winhand", rev = "409e692ad86e2d684cf1473931de3d617adb697c" }
+winhand-proto = { git = "https://github.com/safzanpirani/winhand", rev = "8bd13949dfd859e70be607bf5c7fb445b67c81e3" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

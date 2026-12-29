@@ -1,6 +1,7 @@
 //! Accessibility roles as the names agents already know from Windows, and what each control does.
 
-use winhand_proto::tree::norm_role;
+use winhand_proto::geometry::Rect;
+use winhand_proto::tree::{UiNode, norm_role};
 
 /// What one press does to a control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +110,15 @@ pub fn is_view_service(path: &str) -> bool {
     path.contains(".xpc/Contents/MacOS/") || path.contains(".appex/Contents/MacOS/")
 }
 
+/// Whether a group that fills much of the window lists nothing inside. It may be a web view whose page is still to come.
+pub fn may_hold_page(nodes: &[UiNode]) -> bool {
+    let Some(window) = nodes.first().map(|w| w.rect) else { return false };
+    let area = |r: Rect| i64::from(r.width) * i64::from(r.height);
+    let empty = |i: usize| nodes.get(i + 1).is_none_or(|next| next.depth <= nodes[i].depth);
+    !nodes.iter().any(|n| n.role == "Document")
+        && nodes.iter().enumerate().skip(1).any(|(i, n)| n.role == "Group" && 4 * area(n.rect) >= area(window) && empty(i))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +207,25 @@ mod tests {
                 assert_eq!(class.as_deref(), Some(SECURE));
             }
         }
+    }
+
+    #[test]
+    fn a_large_group_with_nothing_in_it_may_hold_a_page() {
+        let node = |index, role: &str, depth, (width, height)| -> UiNode {
+            serde_json::from_value(serde_json::json!({
+                "index": index, "role": role, "name": "", "depth": depth, "enabled": true, "focused": false, "offscreen": false,
+                "rect": {"x": 0, "y": 0, "width": width, "height": height}
+            }))
+            .unwrap()
+        };
+        let window = node(0, "Window", 0, (760, 560));
+        let (view, button) = (node(1, "Group", 1, (760, 500)), node(2, "Button", 1, (80, 24)));
+        assert!(may_hold_page(&[window.clone(), view.clone(), button.clone()]));
+        assert!(may_hold_page(&[window.clone(), view.clone()]));
+        // A box around controls, a small empty one, and a page that is there.
+        assert!(!may_hold_page(&[window.clone(), view.clone(), node(2, "Button", 2, (80, 24))]));
+        assert!(!may_hold_page(&[window.clone(), node(1, "Group", 1, (100, 100)), button]));
+        assert!(!may_hold_page(&[window, view, node(2, "Document", 2, (760, 500))]));
+        assert!(!may_hold_page(&[]));
     }
 }

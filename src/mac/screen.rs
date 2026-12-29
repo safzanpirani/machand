@@ -84,10 +84,25 @@ pub struct Win {
     pub on_screen: bool,
 }
 
+impl Win {
+    /// A window of an app, as opposed to menus, panels above everything and helper windows without an area.
+    pub fn ordinary(&self) -> bool {
+        self.layer == 0 && self.rect.width > 1 && self.rect.height > 1
+    }
+}
+
 /// Windows from front to back; with `all`, also hidden, minimized and other-Space ones.
 pub fn windows(all: bool) -> Vec<Win> {
-    let options = u32::from(!all) | 16;
-    let Some(list) = (unsafe { Cf::owned(CGWindowListCopyWindowInfo(options, 0)) }) else {
+    list(u32::from(!all) | 16, 0)
+}
+
+/// The windows on the screen that are above this one. For a window that is not on the screen the system names all of them.
+pub fn above(window: u32) -> Vec<Win> {
+    list(2 | 16, window)
+}
+
+fn list(options: u32, window: u32) -> Vec<Win> {
+    let Some(list) = (unsafe { Cf::owned(CGWindowListCopyWindowInfo(options, window)) }) else {
         return Vec::new();
     };
     list.as_array()

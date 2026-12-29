@@ -83,7 +83,7 @@ fn acts(op: &Value) -> u32 {
 /// What a hand does for an act. Never what is typed, nor how much.
 fn gesture(kind: &ActionKind) -> Option<&'static str> {
     Some(match kind {
-        ActionKind::Invoke | ActionKind::Click { .. } | ActionKind::Select | ActionKind::Expand | ActionKind::Collapse | ActionKind::SetRangeValue { .. } => "press",
+        ActionKind::Invoke | ActionKind::Click { .. } | ActionKind::Drag { .. } | ActionKind::Select | ActionKind::Expand | ActionKind::Collapse | ActionKind::SetRangeValue { .. } => "press",
         ActionKind::Toggle => "toggle",
         ActionKind::SetValue { .. } | ActionKind::TypeText { .. } | ActionKind::PasteText { .. } => "type",
         // There is no gesture for sideways.

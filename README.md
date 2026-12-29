@@ -52,6 +52,7 @@ A name that does not exist gets an error with the names that do: `"code":"not_fo
 
 - Reading app windows, dialogs and web pages in Chromium and Electron apps as text, also when other windows cover them.
 - Pressing, typing, setting fields and sliders, choosing from lists, scrolling and sending shortcuts to windows in the background.
+- Dragging something to another place in the same window: a row of a list, a slider, a shape in a drawing. A row that is dropped on another row of its list takes the place of that row.
 - Running menu bar commands by their path, such as File > New, without opening the menu. This also works in an app that has no window open.
 - Reading typed text and the values it set in fields, boxes and sliders back before it reports success, where the app tells them. When it cannot tell what happened, it says so.
 - Pictures of a single window as JPEG or PNG, for what has no controls.
@@ -64,6 +65,8 @@ A name that does not exist gets an error with the names that do: `"code":"not_fo
 - `windows` lists the current Space. With `"include_minimized":true` it also names minimized windows and those on other Spaces. The latter can be read only after their app has come to the front.
 - It takes pictures of windows, not of the whole screen.
 - Open and save panels belong to another process. Their fields and buttons work, but keys such as Escape do not reach them.
+- A drag stays inside one window. Dropped on a row by its name, a row of a list always goes above or below that row; to put a file into a folder of the list, name the folder's place as a point. macOS itself carries what is dragged out of a list, and may not drop it where another window covers the place. Then the answer says that it was not dropped. The answer to other drags says only that the drag was sent, so read the window after it.
+- An option of a pop-up button in the background is chosen by typing its first word. If another option starts with the same word, that one can be chosen for a moment before machand opens the list and picks the right one. An app that acts on each choice at once then acts on both.
 - Menu bar items that macOS hides behind its overflow button are not readable.
 - Rows that are scrolled out of sight are left out of a reading. Ask with `"include_offscreen":true` for all of them.
 - `observe` stops after `max_nodes` controls (600, or up to 5000 if you ask for them) and `find` after 5000. Then the answer has `"truncated":true`, and what it does not name may still be in the window.
@@ -112,7 +115,7 @@ Use `machand call --op -` to work with Mac app windows. It reads one JSON reques
 - Look: {"method":"windows"}, then {"method":"observe","window":{"title":"…"}}. Read `.result.compact_text`; leave out `.result.nodes`.
 - Act: {"method":"batch","window":{"title":"…"},"steps":[…,{"step":"observe"}]}. Send every step you already know in one request; the window afterwards is in `.result.steps[-1].result.compact_text`.
   A step is {"step":"act","target":{"by":"locator","name":"Save"},"kind":{"action":"invoke"}}.
-  Other actions: {"action":"set_value","value":"…"}, {"action":"type_text","text":"…"}, {"action":"hotkey","keys":["cmd","s"]}.
+  Other actions: {"action":"set_value","value":"…"}, {"action":"type_text","text":"…"}, {"action":"hotkey","keys":["cmd","s"]}, {"action":"drag","to":{"by":"locator","name":"…"}}, {"action":"move"} to see a tooltip in the window in front.
 - Menus: {"method":"menu","window":{"process":"TextEdit"},"path":["File","New"]}.
 - To work where the person can see it: {"method":"raise","window":{"title":"Notes"}} puts a window right behind the app in front, which keeps the keyboard.
 - Closing a window (`window_state` close, Command-W) or quitting an app (Command-Q) by a part of a title that fits several windows is refused with `ambiguous_target`: send the `hwnd` of one from `candidates`.
@@ -123,7 +126,7 @@ Use `machand call --op -` to work with Mac app windows. It reads one JSON reques
 
 ## While you use the device
 
-Your mouse pointer never moves, your clipboard is not used, and the app in front stays there unless a request asks for another one with `focus_window`. Clicks and keys go to the one app they are meant for. If an app comes forward by itself after a step, machand gives the front back to yours, at most twice for each request. It leaves the front alone when you have just clicked or switched apps with a modifier key, as in Command-Tab. If you switched with a plain key, such as Return in a launcher, to the very app that machand is using, that switch can be undone.
+Your mouse pointer stays where it is: only `move`, which points at something for its tooltip, takes it, and only in the window in front while you do not use the mouse. Your clipboard is not used, and the app in front stays there unless a request asks for another one with `focus_window`. Clicks and keys go to the one app they are meant for. If an app comes forward by itself after a step, machand gives the front back to yours, at most twice for each request. It leaves the front alone when you have just clicked or switched apps with a modifier key, as in Command-Tab. If a window of the app in use comes up over yours during a step or in the 1.5 seconds after it, machand has your app raise its own window again, at most eight times for each step. Only one window of the app in front is raised: another one beside it, or a window of a third app, can stay covered. If you switched with a plain key, such as Return in a launcher, to the very app that machand is using, that switch can be undone.
 
 ## Showing the acts
 
@@ -158,7 +161,7 @@ Faults in security are reported as described in [SECURITY.md](SECURITY.md).
 6. A press uses the accessibility action of the control, or a click event sent to that window if there is none.
 7. Text goes in through the field's value where the app allows it, otherwise as key events sent to that app.
 8. Typed text and a value that was set are read again before the step counts as done, where the app tells them. After a press, a click or a shortcut the receipt names a window that opened.
-9. After each step the daemon looks which app is in front and gives the front back if needed.
+9. During a step and shortly after it the daemon watches that no window of the app in use covers yours. After each step it looks which app is in front and gives the front back if needed.
 10. Pictures come from ScreenCaptureKit, which can take a covered window.
 
 ## Numbers

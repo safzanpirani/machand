@@ -2,7 +2,7 @@
 
 use super::ax::{Ax, AxFailure, CGPoint, Fields, Watcher};
 use super::cf::Cf;
-use super::{input, screen};
+use super::{input, keyboard, order, screen};
 use crate::ending::{End, one_meant};
 use crate::{front, keys};
 use crate::roles::{self, Press, common_role, opens_menu, press_of};
@@ -257,7 +257,15 @@ pub fn front_step(asks_focus: bool) {
 
 /// An app this request uses in the background.
 fn front_use(pid: i32) {
+    if FRONT.with_borrow(|f| f.as_ref().is_some_and(|f| !f.asks_focus)) {
+        order::keep_below(pid, deadline());
+    }
     FRONT.with_borrow_mut(|f| f.iter_mut().filter(|f| !f.used.contains(&pid)).for_each(|f| f.used.push(pid)));
+}
+
+/// The act that used apps in the background is over.
+fn front_used() {
+    FRONT.with_borrow(|f| f.iter().for_each(|f| order::acted(&f.used)));
 }
 
 /// Look at the front app. When an app in use came forward by itself, the person's app goes back in
@@ -596,6 +604,15 @@ impl Engine {
                 }
             }
         }
+        // A web view inside another app lists its page only after somebody has asked for it.
+        if !web && new && scope.traverse_document && !walked.2 {
+            let wait = deadline().saturating_duration_since(Instant::now()) / 2;
+            let until = Instant::now() + wait.min(Duration::from_millis(600));
+            while roles::may_hold_page(&walked.0) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(40));
+                walked = self.walk(&t, scope)?;
+            }
+        }
         let (snap, prev) = self.keep(&t, scope, walked);
         Ok((t, snap, prev))
     }
@@ -866,6 +883,13 @@ impl Engine {
                 }
             }
         }
+        // A field and the caption beside it share one too. Nobody acts on a caption.
+        if found.len() > 1 && role.is_none() {
+            let mut fields = found.iter().copied().filter(|n| !matches!(n.role.as_str(), "Text" | "Group" | "Cell" | "Image"));
+            if let (Some(field), None) = (fields.next(), fields.next()) {
+                found = vec![field];
+            }
+        }
         match found[..] {
             [node] => Ok((snap.epoch, node.clone())),
             [] => {
@@ -895,6 +919,15 @@ impl Engine {
         }
     }
 
+    /// Where a drag starts or ends.
+    fn end_of_drag(&mut self, t: &Target, target: &ElementTarget) -> Done<DragEnd> {
+        match *target {
+            ElementTarget::Point { x, y, expect_frame } => Ok(DragEnd::Place(self.point(t, x, y, expect_frame)?)),
+            ElementTarget::Focused => fail(ErrorCode::InvalidRequest, "a drag needs a control or a point at both ends"),
+            _ => self.locate(t, target).map(|(el, node)| DragEnd::Control(el, format!("{:?}", node.name))),
+        }
+    }
+
     // ── acting ──────────────────────────────────────────────────────────────────────────────
 
     /// The app of a window, to watch it.
@@ -905,7 +938,9 @@ impl Engine {
     pub fn act(&mut self, req: &ActRequest) -> Done<ResponsePayload> {
         let t = self.target(req.hwnd)?;
         front_use(t.pid);
-        let (tier, detail) = self.act_on(&t, req)?;
+        let done = self.act_on(&t, req);
+        front_used();
+        let (tier, detail) = done?;
         Ok(ResponsePayload::Act {
             tier_used: tier.into(),
             resolved_point: None,
@@ -936,6 +971,14 @@ impl Engine {
                     Ok((_, said)) if matches!(req.kind, ActionKind::Toggle) && said.ends_with(SAME) => {
                         Err(unconfirmed(&format!("the change of {:?}", node.name)))
                     }
+                    // A click into a field is for typing. A page in the background takes the press and moves no cursor.
+                    Ok(done) if el.text("AXRole").as_deref().is_some_and(keys::is_text_field)
+                        && !done.1.contains("; opened")
+                        && t.app.element("AXFocusedUIElement").as_ref() != Some(&el) =>
+                    {
+                        let _ = keys_to(t, &el);
+                        Ok(done)
+                    }
                     done => done,
                 }
             }
@@ -953,6 +996,13 @@ impl Engine {
                     click_on(t, &el, None, *button, *count)
                 }
             },
+            ActionKind::Drag { to } => {
+                // What is picked up is looked at last: finding the other end may read the whole window, and lists use
+                // their rows again for other items.
+                let to = self.end_of_drag(t, to)?;
+                let from = self.end_of_drag(t, &req.target)?;
+                drag(t, &from, &to)
+            }
             ActionKind::Expand | ActionKind::Collapse => {
                 let open = matches!(req.kind, ActionKind::Expand);
                 let (el, node) = outer(t, self.locate(t, &req.target)?, &["AXRow", "AXComboBox"])?;
@@ -1106,7 +1156,15 @@ impl Engine {
                 let at = live_rect(&el)?.center();
                 Ok(("locate", format!("{:?} at {},{}", node.name, at.x, at.y)))
             }
-            ActionKind::Move => fail(ErrorCode::Unsupported, "the pointer belongs to the person; it is never moved"),
+            ActionKind::Move => {
+                let (spot, help) = if let ElementTarget::Point { x, y, expect_frame } = req.target {
+                    (t.spot(self.point(t, x, y, expect_frame)?)?, None)
+                } else {
+                    let (el, _) = self.locate(t, &req.target)?;
+                    (free_spot(t, &el, None)?, Some(el))
+                };
+                point_at(t, spot, help.as_ref(), Duration::from_millis(req.human_pause_ms))
+            }
         }
     }
 
@@ -1204,6 +1262,7 @@ impl Engine {
         let t = self.target(hwnd).or_else(|_| {
             // A window on another Space becomes readable once its app is in front.
             if let Some(w) = u32::try_from(hwnd).ok().and_then(screen::window) {
+                order::let_go();
                 screen::activate(w.pid);
                 std::thread::sleep(Duration::from_millis(400));
             }
@@ -1228,16 +1287,22 @@ impl Engine {
     pub fn menu(&mut self, hwnd: u64, path: &[String]) -> Done<String> {
         let t = self.target(hwnd)?;
         front_use(t.pid);
-        let what = format!("{:?}", path.join(" > "));
-        enable_command(&t, &menu_item(&t, path)?, &what)?;
-        // Taking the keyboard can make the app fill its menus. A command found before that may then
-        // stand for its neighbour, so find it again.
-        let item = menu_item(&t, path)?;
-        if item.flag("AXEnabled") == Some(false) {
-            return Err(disabled(&what));
-        }
-        Ok(press(&t, &item, "MenuItem", &format!("menu command {what}"))?.1)
+        let done = menu(&t, path);
+        front_used();
+        done
     }
+}
+
+fn menu(t: &Target, path: &[String]) -> Done<String> {
+    let what = format!("{:?}", path.join(" > "));
+    enable_command(t, &menu_item(t, path)?, &what)?;
+    // Taking the keyboard can make the app fill its menus. A command found before that may then
+    // stand for its neighbour, so find it again.
+    let item = menu_item(t, path)?;
+    if item.flag("AXEnabled") == Some(false) {
+        return Err(disabled(&what));
+    }
+    Ok(press(t, &item, "MenuItem", &format!("menu command {what}"))?.1)
 }
 
 /// The apps that have a menu bar item now.
@@ -1503,6 +1568,7 @@ fn press(t: &Target, el: &Ax, role: &str, what: &str) -> Done<(&'static str, Str
     el.set_timeout(PRESS_WAIT);
     let before = if role == "CheckBox" { box_state(el) } else { None };
     in_time()?;
+    let _keyboard = if opens_menu(role) && !what.starts_with("menu command") { keyboard::Keep::from(t.pid, true) } else { None };
     let (tier, done, result) = if press_of(role) == Press::Select {
         match select(el) {
             // Rows in web pages and some lists take a press instead.
@@ -1665,16 +1731,22 @@ fn click_on(t: &Target, el: &Ax, at: Option<Point>, button: MouseButton, count: 
             None => {}
         }
     }
+    uncovered(t, el, &around, spot, "clicked")?;
+    click(t, spot, button, count)
+}
+
+/// Refuse if another control lies over this one at the spot.
+fn uncovered(t: &Target, el: &Ax, around: &[Ax], spot: input::Spot, done: &str) -> Done<()> {
     let mut over = None;
     // A browser answers at once from what it knew before, and correctly a moment later.
-    if !wait_for(150, || {
-        over = cover(t, el, &around, spot);
+    if wait_for(150, || {
+        over = cover(t, el, around, spot);
         over.is_none()
     }) {
-        return Err(RpcError::new(ErrorCode::StaleCapture, format!("{} lies over the control; nothing was clicked", over.unwrap_or_default()))
-            .hint("scroll the control to a free place, or act on what lies over it"));
+        return Ok(());
     }
-    click(t, spot, button, count)
+    Err(RpcError::new(ErrorCode::StaleCapture, format!("{} lies over the control; nothing was {done}", over.unwrap_or_default()))
+        .hint("scroll the control to a free place, or act on what lies over it"))
 }
 
 fn click(t: &Target, spot: input::Spot, button: MouseButton, count: u8) -> Done<(&'static str, String)> {
@@ -1687,6 +1759,140 @@ fn click(t: &Target, spot: input::Spot, button: MouseButton, count: u8) -> Done<
         "posted_click",
         format!("clicked {button:?} x{count} at ({}, {}){}", at.x, at.y, watch.report(Duration::from_millis(120))),
     ))
+}
+
+/// Point at something, for what shows only then. Apps ask the system where the real pointer is, so nothing else will do.
+/// It belongs to the person: it moves only over the window in front, and not while they use it.
+fn point_at(t: &Target, spot: input::Spot, el: Option<&Ax>, pause: Duration) -> Done<(&'static str, String)> {
+    if screen::front_pid() != Some(t.pid) {
+        return Err(RpcError::new(ErrorCode::FocusNotVerified, "pointing takes the real pointer, so the window has to be in front; nothing was moved")
+            .hint("bring the window to the front first, if the person can be interrupted"));
+    }
+    // A batch sends no pause of its own, and the mouse in the person's hand is not taken in any case.
+    if input::since_person() < pause.max(Duration::from_millis(1_000)) {
+        return Err(RpcError::new(ErrorCode::HumanInterrupted, "the person is using the mouse or the keyboard; nothing was moved"));
+    }
+    let at = Point::new(spot.screen.x as i32, spot.screen.y as i32);
+    if screen::above(spot.window).iter().any(|w| w.ordinary() && w.rect.contains(at)) {
+        return fail(ErrorCode::StaleCapture, "another window covers that place; nothing was moved");
+    }
+    in_time()?;
+    let before: HashSet<u32> = screen::windows(false).iter().map(|w| w.id).collect();
+    input::point_at(spot.screen).map_err(|e| RpcError::new(ErrorCode::Unsupported, e))?;
+    // A tooltip is a small window above the others, and comes after about a second.
+    let mut shown = None;
+    wait_for(1_800, || {
+        shown = screen::windows(false).into_iter().find(|w| w.pid == t.pid && w.layer > 0 && !before.contains(&w.id));
+        shown.is_some()
+    });
+    let text = el.filter(|_| shown.is_some()).and_then(|el| el.text("AXHelp")).filter(|text| !text.is_empty());
+    Ok(("real_pointer", format!("pointed at ({}, {}){}", spot.screen.x, spot.screen.y, match text {
+        Some(text) => format!("; tooltip \"{text}\""),
+        // Its words are in a window of its own, which can be captured.
+        None => shown.map_or(String::new(), |w| format!("; tooltip window {}", w.id)),
+    })))
+}
+
+/// One end of a drag: a point on the screen, or a control and what it is called.
+enum DragEnd {
+    Place(Point),
+    Control(Ax, String),
+}
+
+impl DragEnd {
+    fn name(&self) -> String {
+        match self {
+            Self::Place(at) => format!("({}, {})", at.x, at.y),
+            Self::Control(_, name) => name.clone(),
+        }
+    }
+
+    /// The row of a list that holds the control.
+    fn row(&self) -> Option<Ax> {
+        let Self::Control(el, _) = self else { return None };
+        std::iter::successors(Some(el.clone()), |e| e.element("AXParent"))
+            .take(6)
+            .find(|e| e.text("AXRole").as_deref() == Some("AXRow"))
+    }
+
+    fn spot(&self, t: &Target) -> Done<input::Spot> {
+        match self {
+            Self::Place(at) => t.spot(*at),
+            Self::Control(el, _) => free_spot(t, el, None),
+        }
+    }
+}
+
+/// The middle of the part of a control that shows, or `at`, if the mouse would reach the control there.
+fn free_spot(t: &Target, el: &Ax, at: Option<Point>) -> Done<input::Spot> {
+    let (spot, around) = aim(t, el, at)?;
+    uncovered(t, el, &around, spot, "dragged")?;
+    Ok(spot)
+}
+
+/// Lists put a dropped row above or below the one it is dropped on, by the half it is over. To take the place of that
+/// row, one that goes down has to land below it, and one that goes up above it. The height from the top of the row.
+fn takes_place(height: i32, goes_down: bool) -> i32 {
+    let edge = (height / 4).max(1);
+    if goes_down { height - edge } else { edge }
+}
+
+fn drag(t: &Target, from: &DragEnd, to: &DragEnd) -> Done<(&'static str, String)> {
+    let (start, mut end) = (from.spot(t)?, to.spot(t)?);
+    if start.window != end.window {
+        return fail(ErrorCode::Unsupported, "both ends of a drag have to be in the same window");
+    }
+    if let (Some(moved), Some(place)) = (from.row(), to.row())
+        && moved != place
+        && moved.element("AXParent") == place.element("AXParent")
+    {
+        let (a, b) = (live_rect(&moved)?, live_rect(&place)?);
+        if a.y != b.y {
+            // A row at the edge of a list may show only in part, and beside the list is something else.
+            end = free_spot(t, &place, Some(Point::new(end.screen.x as i32, b.y + takes_place(b.height, b.y > a.y))))?;
+        }
+    }
+    // An item that the system carries drops into the window that shows at that place.
+    let others: Vec<Rect> = screen::above(end.window).into_iter().filter(|w| w.ordinary() && w.pid != end.pid).map(|w| w.rect).collect();
+    let at = Point::new(end.screen.x as i32, end.screen.y as i32);
+    let place = match to {
+        DragEnd::Place(_) => None,
+        DragEnd::Control(el, _) => Some(to.row().unwrap_or_else(|| el.clone())),
+    };
+    let wide = place.as_ref().map_or(Ok(Rect::new(at.x, at.y, 1, 1)), live_rect)?;
+    match front::in_the_open(at, intersect(t.rect, wide), &others) {
+        Some(open) if open == at => {}
+        Some(open) if place.is_some() => end = free_spot(t, place.as_ref().unwrap_or(&t.root), Some(open))?,
+        _ => {
+            return Err(RpcError::new(ErrorCode::Unsupported, format!("a window of another app covers {}, so nothing can be dropped there; nothing was sent", to.name()))
+                .hint("move this window to a free place (place), or drop on a part of it that shows"));
+        }
+    }
+    // The system shows an item that it carries for an app in a window of that app on this layer.
+    const CARRIED: i64 = 500;
+    let carried = || -> HashSet<u32> {
+        screen::windows(false).into_iter().filter(|w| w.layer == CARRIED && w.pid == start.pid).map(|w| w.id).collect()
+    };
+    let before = carried();
+    let watch = Watch::new(t.pid);
+    in_time()?;
+    front_use(start.pid);
+    // A press makes an app active that is not, and brings it forward. One that takes itself for active just starts to drag.
+    let active = || t.app.flag("AXFrontmost") == Some(true) && has_keyboard(t);
+    if t.window().is_some() && screen::front_pid() != Some(t.pid) && !active() {
+        make_key(t);
+        wait_for(300, active);
+    }
+    let _keyboard = keyboard::Keep::from(start.pid, false);
+    let done = input::drag(start, end, || !carried().is_subset(&before))
+        .map_err(|e| RpcError::new(ErrorCode::Unsupported, e).retryable(false))?;
+    let (from, to) = (from.name(), to.name());
+    if done == input::Dropped::Held {
+        return Err(RpcError::new(ErrorCode::Unsupported, format!("{from} was picked up, but the system did not drop it on {to}"))
+            .retryable(false)
+            .hint("look at the window before trying again"));
+    }
+    Ok(("posted_drag", format!("dragged {from} to {to}{}", watch.report(Duration::from_millis(120)))))
 }
 
 // ── text ────────────────────────────────────────────────────────────────────────────────────
@@ -2011,6 +2217,15 @@ fn choose(t: &Target, el: &Ax, name: &str, option: &str) -> Done<String> {
         let now = el.text("AXValue").unwrap_or_default();
         return fail(ErrorCode::NotFound, format!("{name} has no option {option:?}; it shows {now:?}"));
     }
+    let before = el.text("AXValue");
+    if items().is_empty() && choose_closed(t, el, option) {
+        return Ok(format!("chose {option:?} in {name}"));
+    }
+    // Typing may have chosen another option with the same first word. Then the menu has to put that right.
+    let typed = el.text("AXValue") != before;
+    if typed && out_of_time() {
+        return Err(unconfirmed(&format!("the choice in {name}")));
+    }
     press(t, el, "PopUpButton", name)?;
     let mut options = Vec::new();
     wait_for(800, || {
@@ -2028,7 +2243,10 @@ fn choose(t: &Target, el: &Ax, name: &str, option: &str) -> Done<String> {
         }
     };
     let Some(pick) = pick else {
-        close_menu();
+        let old = options.iter().find(|i| typed && before.as_ref() == Some(&title(i)));
+        if old.is_none_or(|old| old.perform("AXPress").is_err()) {
+            close_menu();
+        }
         if options.is_empty() && has_keyboard(t) {
             let _ = input::press_keys(t.pid, keys::Chord { flags: 0, key: 53 });
         }
@@ -2044,6 +2262,33 @@ fn choose(t: &Target, el: &Ax, name: &str, option: &str) -> Done<String> {
     }
     close_menu();
     Err(unconfirmed(&format!("the choice in {name}")))
+}
+
+/// Pick an option of a closed pop-up button by typing its first word, and tell whether it shows it now. In a window behind
+/// others an opened menu would bring that window over the one in front and take the person's keyboard for a moment.
+fn choose_closed(t: &Target, el: &Ax, option: &str) -> bool {
+    // The list takes the letters once they have stopped for about a second.
+    const TAKES: Duration = Duration::from_millis(1_800);
+    let word = keys::first_word(option);
+    // The menu needs time as well, if typing does not choose the option.
+    let in_front = || screen::front_pid() == Some(t.pid);
+    if word.is_empty() || t.window().is_none() || Instant::now() + 2 * TAKES > deadline() || in_front() {
+        return false;
+    }
+    let had = t.app.element("AXFocusedUIElement").filter(|had| had != el);
+    let caret = had.as_ref().and_then(Ax::selection);
+    let shows = || el.text("AXValue").is_some_and(|v| v.trim().to_lowercase() == option.trim().to_lowercase());
+    let chosen = keys_to(t, el).is_ok()
+        && input::spell(|| typing_pid(t, el), word).is_ok()
+        && wait_for(TAKES.as_millis() as u64, shows);
+    if let Some(had) = had {
+        let _ = had.set("AXFocused", &Cf::bool(true));
+        // A field selects all of its text when it gets the keyboard, and what is typed next would replace that.
+        if let Some((start, length)) = caret {
+            let _ = had.set_selection(start, length);
+        }
+    }
+    chosen
 }
 
 fn submit_field(t: &Target, el: &Ax) -> Done<()> {
@@ -2225,6 +2470,8 @@ fn window_state(t: &Target, state: WindowStateOp) -> Done<(&'static str, String)
     let refuse = |e: AxFailure| RpcError::new(ErrorCode::Unsupported, format!("the window does not allow this: {e}"));
     match state {
         WindowStateOp::Focus => {
+            // Here and not when the request begins: another one may use the app until this one has the engine.
+            order::let_go();
             let _ = t.root.set("AXMinimized", &Cf::bool(false));
             let _ = t.root.perform("AXRaise");
             *FOCUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((t.pid, Instant::now()));
@@ -2429,6 +2676,7 @@ pub fn launch(engine: &Mutex<Engine>, step: &LaunchStep, request_deadline: Insta
     let deadline = request_deadline.min(start + Duration::from_millis(step.timeout_ms.min(60_000)));
     let give_back = |opened: u32| {
         front_use(opened as i32);
+        front_used();
         front_look();
     };
     // A file or link belongs to the app that opens its kind, whatever that app is called. An app is known by the

@@ -72,7 +72,7 @@ checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
 
 [[package]]
 name = "machand"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "block2",
  "jpeg-encoder",
@@ -344,8 +344,8 @@ dependencies = [
 
 [[package]]
 name = "winhand-proto"
-version = "0.3.7"
-source = "git+https://github.com/safzanpirani/winhand?rev=409e692ad86e2d684cf1473931de3d617adb697c#409e692ad86e2d684cf1473931de3d617adb697c"
+version = "0.4.0"
+source = "git+https://github.com/safzanpirani/winhand?rev=8bd13949dfd859e70be607bf5c7fb445b67c81e3#8bd13949dfd859e70be607bf5c7fb445b67c81e3"
 dependencies = [
  "serde",
  "serde_json",

@@ -1,7 +1,9 @@
 Third-party notices
 
-The window-server event route and the key-window records in src/mac/input.rs are based on
-Cua Driver (https://github.com/trycua/cua), used under this licence:
+The window-server event route, the key-window records and the drag in src/mac/input.rs, the watch over
+the order of windows in src/mac/order.rs and src/front.rs, and the choice in a closed pop-up button by
+typing in src/mac/engine.rs are based on Cua Driver (https://github.com/trycua/cua), used under this
+licence:
 
 MIT License
 
