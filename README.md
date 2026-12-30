@@ -198,13 +198,15 @@ On 29 and 30 December 2026 I gave ten of its tasks to Claude Sonnet 5.5, five ti
 | machand 0.7.0 | 24 of 25 | 9 of 15 | 10 of 10 | 13 s |
 | machand 0.4.0, before I had seen the tasks | 4 of 15 | 0 of 3 | 0 of 6 | |
 | [cua-driver](https://github.com/trycua/cua) 0.88.1 | 22 of 25 | 1 of 15 | 10 of 10 | 23 s |
-| [Hush](https://github.com/OgnjenAdzic28/hush) 0.10.0, which opens the apps itself | 24 of 25 | 5 of 10 | not run | 14 s |
+| [Hush](https://github.com/OgnjenAdzic28/hush) 0.10.0, which opens the apps itself | 24 of 25 | 5 of 10 | not run | 12 s |
 | Hush 0.10.0, with the apps already open | 3 of 25 | 6 of 15 | 0 of 10 | 13 s |
 | [agent-desktop](https://github.com/vercel-labs/agent-desktop) 1.4.1 | 7 of 25 | 0 of 15 | 6 of 10 | 22 s |
 
 I repaired machand with these tasks in front of me, and nobody did that for the other tools. The second row shows where it started. One task with a mail app, a spreadsheet and GnuCash never passed. The bookkeeping was right in three of its five runs, the spreadsheet in none. Hush can work on a virtual display of its own, so it matters whether the apps are open already.
 
 The agent did not use machand's commands directly. It had the `computer` tool of [fleet](https://github.com/safzanpirani/fleet), which sends several steps in one call and shows what changed.
+
+The raw results are in [hands-benchmark](https://github.com/safzanpirani/hands-benchmark).
 
 ## Build
 
