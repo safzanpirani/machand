@@ -931,7 +931,7 @@ impl Engine {
         match *target {
             ElementTarget::Point { x, y, expect_frame } => Ok(DragEnd::Place(self.point(t, x, y, expect_frame)?)),
             ElementTarget::Focused => fail(ErrorCode::InvalidRequest, "a drag needs a control or a point at both ends"),
-            _ => self.locate(t, target).map(|(el, node)| DragEnd::Control(el, format!("{:?}", node.name))),
+            _ => self.reachable(t, target).map(|(el, node)| DragEnd::Control(el, format!("{:?}", node.name))),
         }
     }
 
@@ -961,22 +961,8 @@ impl Engine {
     /// take the act: into the document that the sheet asks about.
     fn reachable(&mut self, t: &Target, target: &ElementTarget) -> Done<(Ax, UiNode)> {
         let (el, node) = self.locate(t, target)?;
-        let is_sheet = |el: &Ax| el.text("AXRole").as_deref() == Some("AXSheet");
-        let Some(sheet) = t.root.elements("AXChildren").unwrap_or_default().into_iter().find(is_sheet) else { return Ok((el, node)) };
-        let inside = std::iter::successors(Some(el.clone()), |e| e.element("AXParent")).take(64).any(|e| is_sheet(&e));
-        if inside {
-            return Ok((el, node));
-        }
-        let asks = sheet
-            .elements("AXChildren")
-            .unwrap_or_default()
-            .iter()
-            .filter(|c| c.text("AXRole").as_deref() == Some("AXStaticText"))
-            .find_map(|c| c.text("AXValue").filter(|v| !v.trim().is_empty()));
-        Err(RpcError::new(ErrorCode::InvalidRequest, match asks {
-            Some(asks) => format!("a dialog lies over {:?} and has to be answered first: {asks:?}; nothing was done", node.name),
-            None => format!("a dialog lies over {:?} and has to be answered first; nothing was done", node.name),
-        }))
+        not_covered(t, &el, &node.name)?;
+        Ok((el, node))
     }
 
     fn act_on(&mut self, t: &Target, req: &ActRequest) -> Done<(&'static str, String)> {
@@ -1182,7 +1168,8 @@ impl Engine {
                 let field = if no_element {
                     None
                 } else {
-                    let (el, _) = self.locate(t, &req.target)?;
+                    // The sheet has the keyboard, so a key meant for what lies under it would answer the sheet.
+                    let (el, _) = self.reachable(t, &req.target)?;
                     if office::kit(t.pid) == office::Kit::Office && office::is_cell(&el) {
                         office::click_cell(t, &el, 1)?;
                         None
@@ -1335,6 +1322,7 @@ impl Engine {
             )
             .hint("list windows: a dialog or menu may be open"));
         }
+        not_covered(t, &el, &el.text("AXTitle").unwrap_or_default())?;
         for _ in 0..16 {
             let fields = el.fields().map_err(|_| nothing())?;
             let role = common_role(&fields.role, &fields.subrole);
@@ -2562,9 +2550,39 @@ pub(super) fn take_keyboard(t: &Target) -> Done<()> {
     })
 }
 
+/// Refuse what lies under a sheet of its window.
+fn not_covered(t: &Target, el: &Ax, name: &str) -> Done<()> {
+    let is_sheet = |el: &Ax| el.text("AXRole").as_deref() == Some("AXSheet");
+    // An app can keep a sheet that it no longer shows.
+    let shown = |sheet: &Ax| match sheet.window_id().filter(|id| Some(*id) != t.window()).and_then(screen::window) {
+        Some(own) => own.on_screen || !t.window().and_then(screen::window).is_some_and(|w| w.on_screen),
+        None => sheet.rect().is_some_and(|r| !r.is_empty()),
+    };
+    let children = t.root.elements("AXChildren").unwrap_or_default();
+    let Some(sheet) = children.into_iter().find(|child| is_sheet(child) && shown(child)) else { return Ok(()) };
+    // Only what leads up to the window without a sheet in between lies under it. The content of a file panel belongs to
+    // another process, and its parents may lead nowhere.
+    let end = std::iter::successors(Some(el.clone()), |e| e.element("AXParent")).take(200).find(|e| is_sheet(e) || *e == t.root);
+    if end.is_none_or(|end| is_sheet(&end)) {
+        return Ok(());
+    }
+    let texts = sheet.elements("AXChildren").unwrap_or_default();
+    let asks = texts
+        .iter()
+        .filter(|c| c.text("AXRole").as_deref() == Some("AXStaticText"))
+        .find_map(|c| c.text("AXValue").filter(|v| !v.trim().is_empty()));
+    fail(ErrorCode::InvalidRequest, match asks {
+        Some(asks) => format!("a dialog lies over {name:?} and has to be answered first: {asks:?}; nothing was done"),
+        None => format!("a dialog lies over {name:?} and has to be answered first; nothing was done"),
+    })
+}
+
 fn make_key(t: &Target) -> bool {
     let before = t.app.element("AXFocusedWindow").and_then(|w| w.window_id());
     let Ok(window) = u32::try_from(t.hwnd) else { return false };
+    if office::kit(t.pid) == office::Kit::Office {
+        office::gets_keys(t.pid);
+    }
     // When a dialog closed, an app in the background can count itself as active and have no window with the keyboard. It
     // gives it to one only when it becomes active, so it stops being so first.
     if before.is_none() && t.app.flag("AXFrontmost") == Some(true) && screen::front_pid() != Some(t.pid) {
@@ -2586,16 +2604,21 @@ fn keys_to(t: &Target, el: &Ax) -> Done<()> {
             // A browser brings itself to the front when its address field is given the focus, but not for a click into it.
             let own_field = office::kit(t.pid) == office::Kit::Chromium && keys::is_text_field(&el.text("AXRole").unwrap_or_default()) && !in_page(el);
             if own_field {
-                // A click that comes before the browser knows that it is active makes it come to the front for real.
-                wait_for(1_000, || t.app.flag("AXFrontmost") == Some(true));
+                let active = || t.app.flag("AXFrontmost") == Some(true);
                 // The first click after the browser became active can take a while, or be lost.
-                for _ in 0..2 {
-                    if ready() || click_on(t, el, None, MouseButton::Left, 1).is_ok() && wait_for(700, ready) {
-                        front_look();
+                for again in [false, true] {
+                    if again && !active() {
+                        make_key(t);
+                    }
+                    // A click that comes before the browser knows that it is active makes it come to the front for real.
+                    wait_for(1_000, active);
+                    let done = ready() || click_on(t, el, None, MouseButton::Left, 1).is_ok() && wait_for(700, ready);
+                    // Before a second try as well, or what the person types meanwhile goes into the browser.
+                    front_look();
+                    if done {
                         return Ok(());
                     }
                 }
-                front_look();
                 return Err(RpcError::new(ErrorCode::FocusNotVerified, "the field did not take the keyboard; nothing was typed").retryable(true));
             }
             let _ = el.set("AXFocused", &Cf::bool(true));

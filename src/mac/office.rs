@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use winhand_proto::protocol::{ErrorCode, RpcError};
 
-use super::ax::Ax;
+use super::ax::{Ax, AxFailure};
 use super::cf::Cf;
 use super::engine::{Done, Target, fail, has_keyboard, out_of_time, take_keyboard, typing_error, unconfirmed, wait_for};
 use super::{input, screen};
@@ -309,7 +309,10 @@ pub(super) fn sheet_keys(t: &Target, chord: Chord) -> Option<Done<()>> {
     }
     if had_keys(t.pid) {
         let tabs = sheet_tabs(t);
-        let at = tabs.iter().position(|tab| tab.flag("AXSelected") == Some(true))?;
+        // Never by the keys then: they are what LibreOffice crashes at.
+        let Some(at) = tabs.iter().position(|tab| tab.flag("AXSelected") == Some(true)) else {
+            return Some(Err(unconfirmed("which sheet shows; no other was opened")));
+        };
         // At the last sheet the keys do nothing either.
         let Some(tab) = (if next { tabs.get(at + 1) } else { at.checked_sub(1).and_then(|n| tabs.get(n)) }) else { return Some(Ok(())) };
         return Some(show_sheet(t, tab).map(|_| ()));
@@ -332,37 +335,53 @@ fn had_keys(pid: i32) -> bool {
     KEYED.lock().unwrap_or_else(PoisonError::into_inner).contains(&pid)
 }
 
-/// Choose a sheet in the dialog "Go to Sheet" and confirm it. False: that failed, and no dialog is open.
-fn by_dialog(t: &Target, name: &str) -> bool {
-    // The command stands first among those for the next and the previous sheet.
+/// Choose a sheet in the dialog "Go to Sheet" and confirm it. False: this LibreOffice has no such dialog.
+fn by_dialog(t: &Target, name: &str) -> Done<bool> {
+    // The command stands first among those for the next and the previous sheet, and like every one that opens a dialog it
+    // ends with dots. In a LibreOffice without it something else stands there, which must not be pressed.
     let command = sheet_command(t, true)
         .and_then(|next| next.element("AXParent"))
         .and_then(|menu| menu.elements("AXChildren").ok())
-        .and_then(|items| items.into_iter().next());
-    let windows = || t.app.elements("AXWindows").unwrap_or_default();
-    let before = windows();
-    // The command goes to the window of the app that has the keyboard, which can be another document.
-    let Some(command) = command.filter(|_| take_keyboard(t).is_ok()) else { return false };
-    if command.perform("AXPress").is_err() {
-        return false;
-    }
-    let mut dialog = None;
-    wait_for(1_500, || {
-        dialog = windows().into_iter().find(|w| !before.contains(w));
-        dialog.is_some()
-    });
-    let Some(dialog) = dialog else { return false };
-    let mut entry = None;
-    wait_for(600, || {
-        entry = inside(&dialog, 6, &|el, role| role == "AXMenuItem" && el.text("AXTitle").as_deref() == Some(name));
-        entry.is_some()
-    });
-    // The entry takes the selection without saying so. Whether the sheet came is seen by the sheet itself.
-    let chosen = entry.is_some_and(|entry| entry.set("AXSelected", &Cf::bool(true)).is_ok());
-    let button = |attribute: &str, title: &str| {
-        dialog.element(attribute).or_else(|| inside(&dialog, 4, &|el, role| role == "AXButton" && el.text("AXTitle").as_deref() == Some(title)))
+        .and_then(|items| items.into_iter().next())
+        .filter(|item| item.text("AXTitle").is_some_and(|title| title.ends_with('…') || title.ends_with("...")));
+    let Some(command) = command else { return Ok(false) };
+    let failed = |why: &str| {
+        RpcError::new(ErrorCode::Timeout, format!("the sheet {name:?} was not opened: {why}. The other ways to it make LibreOffice crash"))
+            .retryable(false)
+            .hint("save the document, look at the window, and try again")
     };
-    let pressed = chosen && button("AXDefaultButton", "OK").is_some_and(|ok| ok.perform("AXPress").is_ok());
+    // The command goes to the window of the app that has the keyboard, which can be another document.
+    take_keyboard(t)?;
+    let Ok(before) = t.app.elements("AXWindows") else { return Err(failed("the app does not answer")) };
+    if out_of_time() {
+        return Err(failed("the request ran out of time"));
+    }
+    // An app that is slow to answer opens the dialog all the same.
+    match command.perform("AXPress") {
+        Ok(()) | Err(AxFailure::NoAnswer) => {}
+        Err(_) => return Err(failed("its command took no press")),
+    }
+    // Another document can open at the same moment, and nothing may be pressed in that.
+    let opened = || t.app.elements("AXWindows").unwrap_or_default().into_iter().filter(|w| !before.contains(w) && !has_tool_bar(w));
+    let entry_in = |w: &Ax| inside(w, 6, &|el, role| role == "AXMenuItem" && el.text("AXTitle").as_deref() == Some(name));
+    let mut found = None;
+    wait_for(2_100, || {
+        found = opened().find_map(|w| entry_in(&w).map(|entry| (w, entry)));
+        found.is_some()
+    });
+    let button = |dialog: &Ax, attribute: &str, title: &str| {
+        dialog.element(attribute).or_else(|| inside(dialog, 4, &|el, role| role == "AXButton" && el.text("AXTitle").as_deref() == Some(title)))
+    };
+    let Some((dialog, entry)) = found else {
+        // Whether this is the dialog is not known, so it is only cancelled and never closed.
+        if let Some(cancel) = opened().find_map(|w| button(&w, "AXCancelButton", "Cancel")) {
+            let _ = cancel.perform("AXPress");
+        }
+        return Err(failed("its dialog did not come, or does not name the sheet"));
+    };
+    // The entry takes the selection without saying so. Whether the sheet came is seen by the sheet itself.
+    let pressed = entry.set("AXSelected", &Cf::bool(true)).is_ok()
+        && button(&dialog, "AXDefaultButton", "OK").is_some_and(|ok| matches!(ok.perform("AXPress"), Ok(()) | Err(AxFailure::NoAnswer)));
     if pressed {
         // Nothing is asked while the old sheet goes away.
         std::thread::sleep(Duration::from_millis(250));
@@ -370,14 +389,13 @@ fn by_dialog(t: &Target, name: &str) -> bool {
     // The app goes on naming the window for a while after it closed, so the screen is asked.
     let id = dialog.window_id();
     let gone = || id.is_none_or(|id| screen::window(id).is_none_or(|w| !w.on_screen));
-    if !wait_for(if pressed { 1_000 } else { 0 }, gone) {
-        if let Some(cancel) = button("AXCancelButton", "Cancel").or_else(|| dialog.element("AXCloseButton")) {
-            let _ = cancel.perform("AXPress");
-        }
-        wait_for(600, gone);
-        return false;
+    if pressed && wait_for(1_000, gone) {
+        return Ok(true);
     }
-    pressed
+    if let Some(cancel) = button(&dialog, "AXCancelButton", "Cancel").or_else(|| dialog.element("AXCloseButton")) {
+        let _ = cancel.perform("AXPress");
+    }
+    Err(failed(if wait_for(600, gone) { "its dialog could not be confirmed" } else { "its dialog is still open" }))
 }
 
 /// The first element inside `el` that `is` accepts, nearest first.
@@ -403,18 +421,28 @@ pub(super) fn show_sheet(t: &Target, tab: &Ax) -> Done<(&'static str, String)> {
     // LibreOffice 26.8 that was given keys crashes at nearly every change of the sheet by the commands below (6 of 7). When its
     // dialog for going to a sheet was confirmed about a second before, it did not in 280 changes. Why is not known, and
     // cancelling the dialog does not help. The dialog may or may not change the sheet itself, so that is looked at.
+    let mut from = from;
     if had_keys(t.pid) {
-        by_dialog(t, &name);
+        let by_dialog = by_dialog(t, &name);
         release(t);
         // Asked also when the dialog left in doubt what came of it: a step by the commands from there would go too far. The
-        // tabs are late to tell, so the name of the sheet counts too: it ends with the word on the tab.
+        // tabs are late to tell, so the name of the sheet counts too: it ends with the word on the tab. "Old Q1" ends with
+        // "Q1" as well, so the longest name that fits is the one.
+        let names: Vec<String> = tabs.iter().filter_map(|tab| tab.text("AXTitle")).collect();
+        let named = |title: &str| names.iter().filter(|n| title == n.as_str() || title.ends_with(&format!(" {n}"))).max_by_key(|n| n.len()) == Some(&name);
         let there = || {
-            table(t).and_then(|sheet| sheet.text("AXTitle")).is_some_and(|title| title == name || title.ends_with(&format!(" {name}")))
+            table(t).and_then(|sheet| sheet.text("AXTitle")).is_some_and(|title| named(&title))
                 || sheet_tabs(t).iter().any(|tab| shown(tab) && tab.text("AXTitle").as_deref() == Some(name.as_str()))
         };
         if wait_for(1_000, there) {
             return Ok(("ax_press", format!("the sheet {name:?} shows")));
         }
+        // Without the dialog the commands below would most likely end LibreOffice and what is not saved in it.
+        by_dialog?;
+        let Some(now) = tabs.iter().position(shown) else {
+            return Err(unconfirmed(&format!("which sheet shows; {name:?} was not opened")));
+        };
+        from = now;
     }
     let command = sheet_command(t, to > from);
     for _ in 0..to.abs_diff(from) {
@@ -604,7 +632,11 @@ pub(super) fn go_where_asked(t: &Target, confirms: bool) -> Done<()> {
 
 /// Whether the window is a document's and not a dialog.
 fn is_document(t: &Target) -> bool {
-    below(&t.root, 4, &|_, role| role == "AXToolbar").is_some()
+    has_tool_bar(&t.root)
+}
+
+fn has_tool_bar(window: &Ax) -> bool {
+    below(window, 4, &|_, role| role == "AXToolbar").is_some()
 }
 
 /// Whether a field can be typed over. The text of a document cannot: to select all there means all of the document.
