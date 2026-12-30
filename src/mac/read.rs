@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use winhand_proto::geometry::Rect;
@@ -48,10 +48,12 @@ enum Exact {
     /// A first reading is under way.
     GettingReady,
     Ready,
-    /// It failed; the rough way answers until then.
+    /// It failed, and each try can keep a processor busy for a minute. The rough way answers until then.
     Later(Instant),
 }
 static EXACT: Mutex<Exact> = Mutex::new(Exact::Untried);
+/// How often it failed in a row.
+static FAILED: AtomicUsize = AtomicUsize::new(0);
 
 fn set_exact(now: Exact) {
     *EXACT.lock().unwrap_or_else(PoisonError::into_inner) = now;
@@ -139,7 +141,14 @@ fn exactly(image: Arc<Image>, patience: Duration) -> Option<Vec<Seen>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let read = ask(&image, "exact", FIRST);
-        let now = if read.is_ok() { Exact::Ready } else { Exact::Later(Instant::now() + Duration::from_secs(60)) };
+        // macOS gives up after half a minute, which can also mean that the Mac was busy. So soon again first, then less often.
+        let now = if read.is_ok() {
+            FAILED.store(0, Ordering::Relaxed);
+            Exact::Ready
+        } else {
+            let times = FAILED.fetch_add(1, Ordering::Relaxed);
+            Exact::Later(Instant::now() + Duration::from_secs([120, 480, 1_800][times.min(2)]))
+        };
         // In this order: who gives up below looks once more for the answer.
         let _ = tx.send(read);
         set_exact(now);
@@ -275,20 +284,31 @@ fn recognize(width: u32, height: u32, mut rgba: Vec<u8>, exact: bool) -> Result<
             let raw: *mut AnyObject = msg_send![class, new];
             Retained::from_raw(raw).ok_or_else(|| "the text reader did not start".to_string())
         };
-        let request = new(c"VNRecognizeTextRequest")?;
-        let _: () = msg_send![&*request, setRecognitionLevel: if exact { 0isize } else { 1 }];
-        // Controls hold codes and amounts as often as words.
-        let _: () = msg_send![&*request, setUsesLanguageCorrection: Bool::NO];
         let options = new(c"NSDictionary")?;
         let raw: *mut AnyObject = msg_send![AnyClass::get(c"VNImageRequestHandler").ok_or("this macOS reads no text")?, alloc];
         let raw: *mut AnyObject = msg_send![raw, initWithCGImage: image.raw().cast::<CGImage>().cast_mut(), options: &*options];
         let handler = Retained::from_raw(raw).ok_or("the text reader took no image")?;
-        let requests: Retained<AnyObject> = msg_send![AnyClass::get(c"NSArray").ok_or("no arrays")?, arrayWithObject: &*request];
-        let mut error: *mut AnyObject = std::ptr::null_mut();
-        let done: Bool = msg_send![&*handler, performRequests: &*requests, error: &mut error];
-        if !done.as_bool() {
-            return Err(screen::error_text(error));
-        }
+        let ask = |revision: Option<usize>| -> Result<Retained<AnyObject>, String> {
+            let request = new(c"VNRecognizeTextRequest")?;
+            if let Some(revision) = revision {
+                let known: Retained<AnyObject> = msg_send![request.class(), supportedRevisions];
+                let known: Bool = msg_send![&*known, containsIndex: revision];
+                if !known.as_bool() {
+                    return Err(format!("this macOS has no revision {revision}"));
+                }
+                let _: () = msg_send![&*request, setRevision: revision];
+            }
+            let _: () = msg_send![&*request, setRecognitionLevel: if exact { 0isize } else { 1 }];
+            // Controls hold codes and amounts as often as words.
+            let _: () = msg_send![&*request, setUsesLanguageCorrection: Bool::NO];
+            let requests: Retained<AnyObject> = msg_send![AnyClass::get(c"NSArray").ok_or("no arrays")?, arrayWithObject: &*request];
+            let mut error: *mut AnyObject = std::ptr::null_mut();
+            let done: Bool = msg_send![&*handler, performRequests: &*requests, error: &mut error];
+            if done.as_bool() { Ok(request) } else { Err(screen::error_text(error)) }
+        };
+        // Exactly the same is read by revisions 2 and 3, but on macOS 27.4 with an M4 the newer one ends in an error after
+        // half a minute, on every kind of processor.
+        let request = if exact { ask(Some(2)).or_else(|_| ask(None))? } else { ask(None)? };
         let lines: Option<Retained<AnyObject>> = msg_send![&*request, results];
         let Some(lines) = lines else { return Ok(Vec::new()) };
         let mut found = Vec::new();

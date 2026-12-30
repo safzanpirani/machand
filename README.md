@@ -77,7 +77,7 @@ A name that does not exist gets an error with the names that do: `"code":"not_fo
 - `observe` stops after `max_nodes` controls (600, or up to 5000 if you ask for them) and `find` after 5000. Then the answer has `"truncated":true`, and what it does not name may still be in the window.
 - Programs that sleep while they are in the background answer slowly there. In the Godot editor a key can take seconds, and a request can run out of time.
 - Of a window that names no controls only the texts are listed. For boxes, icons and what is greyed out the agent needs a picture and clicks a point. Of 162 texts in five test windows 158 were read right.
-- After an update macOS needs about 50 seconds to get its text recognition ready. Until then such texts are read in a quicker and rougher way, which mixes up letters and digits. Their `class_name` is then `picture, read roughly` instead of `picture`.
+- After an update macOS needs 15 to 50 seconds to get its text recognition ready. Until then such texts are read in a quicker and rougher way, which mixes up letters and digits. Their `class_name` is then `picture, read roughly` instead of `picture`.
 
 ## Install
 
