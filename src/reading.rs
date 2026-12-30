@@ -120,6 +120,10 @@ pub fn mend(image: Pixels, seen: &mut Seen) {
         seen.rect.width += (seen.rect.x - x).max(0);
         seen.rect.x = seen.rect.x.min(x);
     }
+    // An icon before a name is often read as a dot or a ring.
+    if let Some(name) = seen.text.strip_prefix(['•', '○', '●', '◦', '·']).map(str::trim_start).filter(|n| !n.is_empty()) {
+        seen.text = name.to_string();
+    }
     const TWINS: [(&str, &str); 2] = [("АВЕКМНОРСТХаеорсухі", "ABEKMHOPCTXaeopcyxi"), ("ΑΒΕΖΗΙΚΜΝΟΡΤΥΧο", "ABEZHIKMNOPTYXo")];
     let words = seen.text.split(' ').map(|word| {
         if !word.chars().any(|c| c.is_ascii_alphabetic()) {
@@ -195,37 +199,55 @@ pub fn at_same_place(a: Rect, b: Rect) -> bool {
     (a.center().y - b.center().y).abs() <= 4 && (a.x - b.x).abs() <= 6 && (a.width - b.width).abs() <= 8
 }
 
-/// Where a text of an earlier reading stands now: at its old place, or alone at another.
-pub fn find_again<'a>(texts: &'a [Seen], text: &str, rect: Rect) -> Option<&'a Seen> {
+/// Where a text of an earlier reading stands now: at its old place, or at another if there is no doubt that it moved there.
+/// `before`: all texts of that reading.
+pub fn find_again<'a>(texts: &'a [Seen], before: &[Seen], text: &str, rect: Rect) -> Option<&'a Seen> {
     let old = rect.center();
     let near = |t: &Seen| (t.rect.center().y - old.y).abs() <= 4 && (t.rect.x - rect.x).abs() <= 6;
     if let Some(there) = texts.iter().find(|t| near(t)) {
         // The same letters are not read the same way every time.
         return alike(&there.text, text).then_some(there);
     }
+    // Of two that were there, the one that is left may be the other one. And after a list was scrolled, a date or an amount
+    // that was in one row shows in another one, which its neighbours tell.
+    only(before, text)?;
+    let moved = only(texts, text)?;
+    (beside(before, text, rect) == beside(texts, text, moved.rect)).then_some(moved)
+}
+
+fn only<'a>(texts: &'a [Seen], text: &str) -> Option<&'a Seen> {
     let mut same = texts.iter().filter(|t| t.text == text);
-    match (same.next(), same.next()) {
-        (Some(only), None) => Some(only),
-        _ => None,
-    }
+    same.next().filter(|_| same.next().is_none())
 }
 
-/// Whether two readings can be of the same text: most characters agree. Digits decide, for amounts and dates of two rows
-/// differ in one of them.
+/// What stands in one row with a text.
+fn beside<'a>(texts: &'a [Seen], text: &str, rect: Rect) -> Vec<&'a str> {
+    let mut row: Vec<_> = texts.iter().filter(|t| t.text != text && same_row(t.rect, rect)).map(|t| t.text.as_str()).collect();
+    row.sort_unstable();
+    row
+}
+
+/// Whether two readings can be of the same text: they differ only in letters that look the same. One letter more is another
+/// text, for "Connect" can become "Disconnect" where it stands, and one row of a list "Item B" where "Item A" was.
 fn alike(a: &str, b: &str) -> bool {
-    let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
-    let (a_chars, b_chars): (Vec<_>, Vec<_>) = (a.to_lowercase().chars().collect(), b.to_lowercase().chars().collect());
-    let long = a_chars.len().max(b_chars.len());
-    let same = a_chars.iter().zip(&b_chars).filter(|(x, y)| x == y).count()
-        .max(a_chars.iter().rev().zip(b_chars.iter().rev()).filter(|(x, y)| x == y).count());
-    a == b || digits(a) == digits(b) && long > 2 && same * 3 >= long * 2
+    let shape = |s: &str| {
+        let lower = s.to_lowercase().replace('…', "...");
+        lower.chars().filter(|c| !c.is_whitespace()).map(|c| match c {
+            'i' | 'j' | '|' => 'l',
+            'h' => 'n',
+            c => c,
+        }).collect::<String>()
+    };
+    a == b || shape(a) == shape(b)
 }
 
-/// Whether a text is part of the window's title, which is listed already.
-pub fn is_of_title(text: &str, title: &str) -> bool {
+/// Whether a text is the window's title or a part of it, which is listed already. The same word further down is something
+/// of its own, such as the account "Cash" in a window of an app with that word in its name.
+pub fn is_of_title(seen: &Seen, title: &str) -> bool {
+    const TITLE_BAR: i32 = 30;
     let bare = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-    let text = bare(text);
-    text.chars().count() > 2 && bare(title).contains(&text)
+    let text = bare(&seen.text);
+    seen.rect.center().y < TITLE_BAR && text.chars().count() > 2 && bare(title).contains(&text)
 }
 
 #[cfg(test)]
@@ -268,14 +290,43 @@ mod tests {
     #[test]
     fn a_text_is_pressed_only_where_it_still_stands() {
         let now = [seen("GNC-512", 10, 20, 50), seen("GNC-518", 10, 40, 50), seen("Finish", 200, 0, 40)];
+        let find = |before: &[Seen], text, rect| find_again(&now, before, text, rect);
         // Another row has come to that place.
-        assert_eq!(find_again(&now, "GNC-514", Rect::new(10, 20, 50, 12)), None);
+        assert_eq!(find(&[], "GNC-514", Rect::new(10, 20, 50, 12)), None);
         // It moved, and there is only one.
-        assert_eq!(find_again(&now, "GNC-518", Rect::new(10, 90, 50, 12)), Some(&now[1]));
+        assert_eq!(find(&[seen("GNC-518", 10, 90, 50)], "GNC-518", Rect::new(10, 90, 50, 12)), Some(&now[1]));
+        // There were two, so this may be the other one.
+        assert_eq!(find(&[seen("GNC-518", 10, 90, 50), seen("GNC-518", 10, 40, 50)], "GNC-518", Rect::new(10, 90, 50, 12)), None);
         // Read a little differently.
-        assert_eq!(find_again(&now, "Finisn", Rect::new(201, 1, 40, 12)), Some(&now[2]));
+        assert_eq!(find(&[], "Finisn", Rect::new(201, 1, 40, 12)), Some(&now[2]));
         // Two of them, and neither at the old place.
-        assert_eq!(find_again(&[seen("Edit", 0, 0, 20), seen("Edit", 90, 0, 20)], "Edit", Rect::new(40, 0, 20, 12)), None);
+        let edit = seen("Edit", 40, 0, 20);
+        assert_eq!(find_again(&[seen("Edit", 0, 0, 20), seen("Edit", 90, 0, 20)], std::slice::from_ref(&edit), "Edit", edit.rect), None);
+    }
+
+    #[test]
+    fn a_date_of_one_row_is_not_that_of_the_row_that_was_scrolled_there() {
+        let row = |number: &str, y| [seen("09/11/26", 10, y, 50), seen(number, 80, y, 50)];
+        let before = row("GNC-514", 90);
+        let find = |now: &[Seen]| find_again(now, &before, "09/11/26", before[0].rect).is_some();
+        assert!(find(&row("GNC-514", 40)));
+        assert!(!find(&row("GNC-630", 40)));
+    }
+
+    #[test]
+    fn a_button_that_changed_in_its_place_is_another_one() {
+        for (was, is) in [("Connect", "Disconnect"), ("Lock", "Unlock"), ("Show details", "Hide details"), ("Edit", "Exit"), ("Item A", "Item B"), ("5.00", "-5.00")] {
+            assert_eq!(find_again(&[seen(is, 10, 20, 60)], &[], was, Rect::new(10, 20, 60, 12)), None, "{was} {is}");
+        }
+        assert!(find_again(&[seen("Save as...", 10, 20, 60)], &[], "Save As…", Rect::new(10, 20, 60, 12)).is_some());
+    }
+
+    #[test]
+    fn only_what_stands_in_the_title_bar_is_of_the_title() {
+        let title = "Household - Accounts - CashBook";
+        assert!(is_of_title(&seen("Accounts - CashBook", 100, 8, 200), title));
+        assert!(!is_of_title(&seen("Cash", 20, 120, 40), title));
+        assert!(!is_of_title(&seen("File", 20, 8, 40), title));
     }
 
     #[test]
@@ -308,6 +359,7 @@ mod tests {
             seen.text
         };
         assert_eq!(read("Liabilities:\u{410}ccounts Pr"), "Liabilities:Accounts Pr");
+        assert_eq!(read("\u{2022} Enemy1"), "Enemy1");
         // A Russian word stays one.
         assert_eq!(read("Счёт A"), "Счёт A");
     }

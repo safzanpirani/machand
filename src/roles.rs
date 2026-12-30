@@ -119,9 +119,49 @@ pub fn may_hold_page(nodes: &[UiNode]) -> bool {
         && nodes.iter().enumerate().skip(1).any(|(i, n)| n.role == "Group" && 4 * area(n.rect) >= area(window) && empty(i))
 }
 
+/// Whether a listing gives an agent next to nothing to work with, as in GTK apps, games and programs that draw their own
+/// controls: nothing beside the buttons and the title of the window has a name, or at most two things have one that take up
+/// little of a large window. A small dialog, or a window with one text field from edge to edge, says all there is.
+pub fn names_nothing(nodes: &[UiNode], title: &str) -> bool {
+    let area = |n: &UiNode| i64::from(n.rect.width.max(0)) * i64::from(n.rect.height.max(0));
+    let named = |n: &&UiNode| {
+        let held = n.value.as_deref().unwrap_or(&n.name);
+        n.depth > 0 && (!held.is_empty() && held != title || matches!(n.role.as_str(), "Edit" | "Document"))
+            && !(n.role == "Button" && ["Close window", "Zoom window", "Minimize window"].contains(&n.name.as_str()))
+    };
+    let few: Vec<_> = nodes.iter().filter(named).take(3).collect();
+    let window = nodes.first().map_or(0, area);
+    let mostly_silent = window >= 600 * 400 && few.iter().map(|n| area(n)).sum::<i64>() * 5 < window;
+    few.len() < 3 && (mostly_silent || few.iter().all(|n| matches!(n.role.as_str(), "Group" | "Pane" | "Custom" | "Image")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_window_that_says_nothing_of_its_controls_names_nothing() {
+        let node = |role: &str, name: &str, depth| UiNode {
+            index: 0, role: role.into(), name: name.into(), value: None, automation_id: None, class_name: None, framework_id: None,
+            runtime_id: Vec::new(), rect: Rect::new(0, 0, 10, 10), depth, enabled: true, focused: false, offscreen: false,
+            selected: None, toggle_state: None, actions: Vec::new(),
+        };
+        let bare = vec![node("Window", "Ledger", 0), node("Button", "Close window", 1), node("Text", "Ledger", 1), node("Group", "", 1)];
+        let with = |more: &[UiNode]| names_nothing(&[&bare[..], more].concat(), "Ledger");
+        assert!(with(&[]));
+        assert!(with(&[node("Group", "canvas", 1)]));
+        // A small dialog, and a plain text that is still empty.
+        assert!(!with(&[node("Text", "The file is saved.", 1), node("Button", "OK", 1)]));
+        assert!(!with(&[node("Pane", "", 1), node("Edit", "", 2)]));
+        // A search field and a slider in a large window, and nothing about the rest; then one thing more.
+        let sized = |role: &str, name: &str, depth, width, height| UiNode { rect: Rect::new(0, 0, width, height), ..node(role, name, depth) };
+        let mut drawn = vec![sized("Window", "Editor", 0, 1200, 800), sized("Edit", "", 1, 300, 24), sized("Slider", "Zoom", 1, 200, 20)];
+        assert!(names_nothing(&drawn, "Editor"));
+        drawn.push(sized("Button", "Import", 1, 60, 20));
+        assert!(!names_nothing(&drawn, "Editor"));
+        // A large window that is one text field.
+        assert!(!names_nothing(&[sized("Window", "Notes", 0, 1200, 800), sized("Edit", "", 1, 1200, 770)], "Notes"));
+    }
 
     #[test]
     fn a_token_that_stands_for_another_control_is_not_the_expected_one() {

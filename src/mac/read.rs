@@ -57,8 +57,8 @@ fn set_exact(now: Exact) {
     *EXACT.lock().unwrap_or_else(PoisonError::into_inner) = now;
 }
 
-/// The text a window shows now, row by row.
-pub fn window(id: u32, rect: Rect) -> Result<Reading, String> {
+/// The text a window shows now, row by row. `until`: when nobody waits for it any more.
+pub fn window(id: u32, rect: Rect, until: Instant) -> Result<Reading, String> {
     let image = Arc::new(screen::capture(id, true)?);
     let (picture, size) = (pixels(&image).fingerprint(Rect::new(0, 0, image.width as i32, image.height as i32)), (rect.width, rect.height));
     let before = {
@@ -73,7 +73,14 @@ pub fn window(id: u32, rect: Rect) -> Result<Reading, String> {
         known
     };
     let scale = f64::from(image.width) / f64::from(rect.width.max(1));
-    let (mut texts, rough) = read(&image)?;
+    let (mut texts, rough) = match read(&image, until) {
+        Ok(read) => read,
+        Err(e) => {
+            // The next reading still needs what this one would have been compared with.
+            LAST.lock().unwrap_or_else(PoisonError::into_inner).extend(before);
+            return Err(e);
+        }
+    };
     let print = |r: Rect| {
         let to = |v: i32| (f64::from(v) * scale) as i32;
         pixels(&image).fingerprint(Rect::new(to(r.x), to(r.y), to(r.width), to(r.height)))
@@ -107,11 +114,12 @@ static NEXT: AtomicI32 = AtomicI32::new(1);
 
 // ── the reading process ─────────────────────────────────────────────────────────────────────
 
-fn read(image: &Arc<Image>) -> Result<(Vec<Seen>, bool), String> {
-    if let Some(texts) = exactly(image.clone(), PATIENCE) {
+fn read(image: &Arc<Image>, until: Instant) -> Result<(Vec<Seen>, bool), String> {
+    let left = || PATIENCE.min(until.saturating_duration_since(Instant::now()));
+    if let Some(texts) = exactly(image.clone(), left()) {
         return Ok((texts, false));
     }
-    ask(image, "rough", PATIENCE).map(|texts| (texts, true))
+    ask(image, "rough", left()).map(|texts| (texts, true))
 }
 
 /// Read in the exact way, unless macOS is still getting ready for it. It does that again now and then, and only a reading

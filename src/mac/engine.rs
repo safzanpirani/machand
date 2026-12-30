@@ -503,22 +503,39 @@ impl Engine {
         self.web.insert(t.pid)
     }
 
-    /// What a window holds. Of one that names nothing, also the text in its image.
-    fn walk(&self, t: &Target, scope: ObserveScope) -> Done<(Vec<UiNode>, Vec<Listed>, bool)> {
-        let mut walked = Self::walk_from(t, scope, None)?;
-        if let Some(window) = t.window()
-            && !walked.2 && !self.web.contains(&t.pid) && names_nothing(&walked.0, &t.title)
-        {
-            // Without an image the window stays as unnamed as it is.
-            in_time()?;
-            if let Ok(reading) = read::window(window, t.rect) {
-                for seen in reading.texts.into_iter().filter(|s| !reading::is_of_title(&s.text, &t.title)).take(scope.max_nodes.saturating_sub(walked.0.len())) {
-                    walked.1.push(Listed { el: t.root.clone(), own_name: seen.text.clone(), named_by: None });
-                    walked.0.push(seen_node(seen, reading.rough, walked.0.len(), t.rect));
-                }
+    /// Of a window that names nothing, add the text in its image to the listing. False: there may be text that is not in it
+    /// or that was read wrong, so that a text is missing there says nothing.
+    fn add_seen(&self, t: &Target, scope: ObserveScope, walked: &mut (Vec<UiNode>, Vec<Listed>, bool)) -> Done<bool> {
+        let (nodes, elements, truncated) = walked;
+        let Some(window) = t.window() else { return Ok(true) };
+        if *truncated || self.web.contains(&t.pid) || !roles::names_nothing(nodes, &t.title) {
+            return Ok(true);
+        }
+        // An app that draws its own fields cannot say which one is for a password. It protects the keyboard while one is typed.
+        if !screen::can_record() || input::secure() && screen::front_pid() == Some(t.pid) {
+            return Ok(false);
+        }
+        in_time()?;
+        // Without an image the window stays as unnamed as it is.
+        let Ok(reading) = read::window(window, t.rect, deadline()) else { return Ok(false) };
+        // What a field keeps to itself is not told by the image either.
+        let kept_back: Vec<Rect> = nodes
+            .iter()
+            .filter(|n| matches!(n.role.as_str(), "Edit" | "ComboBox") && matches!(n.class_name.as_deref(), None | Some(roles::SECURE)))
+            .map(|n| n.rect)
+            .collect();
+        for seen in reading.texts.into_iter().filter(|s| !reading::is_of_title(s, &t.title)) {
+            if nodes.len() >= scope.max_nodes {
+                *truncated = true;
+                break;
+            }
+            let node = seen_node(seen, reading.rough, nodes.len(), t.rect);
+            if !kept_back.iter().any(|r| overlaps(*r, node.rect)) {
+                elements.push(Listed { el: t.root.clone(), own_name: node.name.clone(), named_by: None });
+                nodes.push(node);
             }
         }
-        Ok(walked)
+        Ok(!reading.rough)
     }
 
     fn walk_from(t: &Target, scope: ObserveScope, row: Option<&Ax>) -> Done<(Vec<UiNode>, Vec<Listed>, bool)> {
@@ -608,7 +625,7 @@ impl Engine {
             traverse_document: req.traverse_document,
         };
         let web = self.enable_web(&t);
-        let mut walked = self.walk(&t, scope)?;
+        let mut walked = Self::walk_from(&t, scope, None)?;
         let new = self.ledger.latest(req.hwnd).is_none();
         // Dialogs and pop-ups of a browser hold no page.
         if web && new && scope.traverse_document && t.root.text("AXSubrole").as_deref() == Some("AXStandardWindow") {
@@ -617,11 +634,11 @@ impl Engine {
             let until = Instant::now() + wait.min(Duration::from_millis(PAGE_WAIT));
             while !walked.2 && lacks_page(&walked.0) && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(150));
-                walked = self.walk(&t, scope)?;
+                walked = Self::walk_from(&t, scope, None)?;
                 if !lacks_page(&walked.0) {
                     // A page lists its controls a moment before they react.
                     std::thread::sleep(Duration::from_millis(500));
-                    walked = self.walk(&t, scope)?;
+                    walked = Self::walk_from(&t, scope, None)?;
                 }
             }
         }
@@ -631,9 +648,10 @@ impl Engine {
             let until = Instant::now() + wait.min(Duration::from_millis(600));
             while roles::may_hold_page(&walked.0) && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(40));
-                walked = self.walk(&t, scope)?;
+                walked = Self::walk_from(&t, scope, None)?;
             }
         }
+        self.add_seen(&t, scope, &mut walked)?;
         let (snap, prev) = self.keep(&t, scope, walked);
         Ok((t, snap, prev))
     }
@@ -946,10 +964,17 @@ impl Engine {
             ElementTarget::Point { x, y, expect_frame } => Ok(DragEnd::Place(self.point(t, x, y, expect_frame)?)),
             ElementTarget::Focused => fail(ErrorCode::InvalidRequest, "a drag needs a control or a point at both ends"),
             _ => {
-                if let Some((ElementTarget::Point { x, y, expect_frame }, _)) = self.seen_at(t, target)? {
-                    return Ok(DragEnd::Place(self.point(t, x, y, expect_frame)?));
+                let mut seen = self.seen_at(t, target)?;
+                if seen.is_none() {
+                    match self.reachable(t, target) {
+                        Err(e) if self.turned_out_seen(t, target, &e) => seen = self.seen_at(t, target)?,
+                        found => return found.map(|(el, node)| DragEnd::Control(el, format!("{:?}", node.name))),
+                    }
                 }
-                self.reachable(t, target).map(|(el, node)| DragEnd::Control(el, format!("{:?}", node.name)))
+                match seen {
+                    Some((ElementTarget::Point { x, y, expect_frame }, _)) => Ok(DragEnd::Place(self.point(t, x, y, expect_frame)?)),
+                    _ => fail(ErrorCode::StaleToken, "that text is gone; nothing was done"),
+                }
             }
         }
     }
@@ -964,11 +989,7 @@ impl Engine {
     pub fn act(&mut self, req: &ActRequest) -> Done<ResponsePayload> {
         let t = self.target(req.hwnd)?;
         front_use(t.pid);
-        let done = match self.seen_target(&t, req) {
-            Ok(Some((at, name))) => self.act_on_seen(&t, req, at, &name),
-            Ok(None) => self.act_on(&t, req),
-            Err(e) => Err(e),
-        };
+        let done = self.act_once(&t, req);
         front_used();
         let (tier, detail) = done?;
         Ok(ResponsePayload::Act {
@@ -980,12 +1001,32 @@ impl Engine {
         })
     }
 
-    /// Where a text of the window's image stands that an act names. None: the act means something else.
-    fn seen_target(&mut self, t: &Target, req: &ActRequest) -> Done<Option<(ElementTarget, String)>> {
+    fn act_once(&mut self, t: &Target, req: &ActRequest) -> Done<(&'static str, String)> {
         // A drag looks for both its ends itself.
-        if matches!(req.kind, ActionKind::Drag { .. }) { Ok(None) } else { self.seen_at(t, &req.target) }
+        if matches!(req.kind, ActionKind::Drag { .. }) {
+            return self.act_on(t, req);
+        }
+        let mut seen = self.seen_at(t, &req.target)?;
+        if seen.is_none() {
+            match self.act_on(t, req) {
+                Err(e) if self.turned_out_seen(t, &req.target, &e) => seen = self.seen_at(t, &req.target)?,
+                done => return done,
+            }
+        }
+        match seen {
+            Some((at, name)) => self.act_on_seen(t, req, at, &name),
+            None => fail(ErrorCode::StaleToken, "that text is gone; nothing was done"),
+        }
     }
 
+    /// Whether an act found no control because the window had to be read for it, and the name turned out to be a text of the
+    /// image. Nothing was done then.
+    fn turned_out_seen(&self, t: &Target, target: &ElementTarget, e: &RpcError) -> bool {
+        e.code == ErrorCode::StaleToken && matches!(target, ElementTarget::Locator { .. })
+            && self.pick_listed(t.hwnd, target).is_ok_and(|(_, n)| is_seen(&n))
+    }
+
+    /// Where a text of the window's image stands that a target names. None: it names something else.
     fn seen_at(&mut self, t: &Target, target: &ElementTarget) -> Done<Option<(ElementTarget, String)>> {
         let Some(window) = t.window() else { return Ok(None) };
         let listed = match target {
@@ -994,7 +1035,7 @@ impl Engine {
                 .filter(|(_, n)| roles::is_expected(&n.role, &n.name, expect_role.as_deref(), expect_name.as_deref())),
             ElementTarget::Locator { .. } => match self.pick_listed(t.hwnd, target) {
                 Ok(found) => Some(found),
-                Err(e) if e.code == ErrorCode::NotFound && self.ledger.latest(t.hwnd).is_none_or(|s| s.nodes.iter().any(is_seen)) => {
+                Err(e) if e.code == ErrorCode::NotFound && self.ledger.latest(t.hwnd).is_some_and(|s| s.nodes.iter().any(is_seen)) => {
                     self.refresh(&whole(t.hwnd))?;
                     self.pick_listed(t.hwnd, target).ok()
                 }
@@ -1004,10 +1045,15 @@ impl Engine {
         };
         let Some((epoch, node)) = listed.filter(|(_, n)| is_seen(n)) else { return Ok(None) };
         let stale = |why: &str| RpcError::new(ErrorCode::StaleToken, format!("{why}; nothing was done")).retryable(true).hint("observe the window again");
-        let corner = self.ledger.resolve(t.hwnd, SnapshotToken { epoch, index: 0 }).map_err(|_| stale("that listing is too old"))?.rect;
-        let now = read::window(window, t.rect).map_err(|e| stale(&format!("the window could not be looked at: {e}")))?;
-        let old = Rect::new(node.rect.x - corner.x, node.rect.y - corner.y, node.rect.width, node.rect.height);
-        let there = reading::find_again(&now.texts, &node.name, old)
+        // What lies under a sheet takes no click, and nothing would tell.
+        not_covered(t, &t.root, &node.name)?;
+        let listing: Vec<_> = (0..).map_while(|index| self.ledger.resolve(t.hwnd, SnapshotToken { epoch, index }).ok()).collect();
+        let corner = listing.first().ok_or_else(|| stale("that listing is too old"))?.rect;
+        let in_window = |r: Rect| Rect::new(r.x - corner.x, r.y - corner.y, r.width, r.height);
+        let before: Vec<_> = listing.iter().filter(|n| is_seen(n)).map(|n| reading::Seen::new(&n.name, in_window(n.rect))).collect();
+        let now = read::window(window, t.rect, deadline()).map_err(|e| stale(&format!("the window could not be looked at: {e}")))?;
+        in_time()?;
+        let there = reading::find_again(&now.texts, &before, &node.name, in_window(node.rect))
             .ok_or_else(|| stale(&format!("the window no longer shows {:?} there", node.name)))?;
         let at = there.rect.center();
         Ok(Some((ElementTarget::Point { x: at.x, y: at.y, expect_frame: Some(t.rect) }, there.text.clone())))
@@ -1017,12 +1063,18 @@ impl Engine {
     fn act_on_seen(&mut self, t: &Target, req: &ActRequest, at: ElementTarget, name: &str) -> Done<(&'static str, String)> {
         let mut act = |target: ElementTarget, kind: ActionKind| self.act_on(t, &ActRequest { target, kind, ..req.clone() });
         let click = || ActionKind::Click { button: MouseButton::Left, count: 1 };
-        let typed = |what: String| ("posted_keys", format!("clicked {name:?} and {what}; {} names no controls, so look at what it shows", t.name));
+        let typed = |what: String| {
+            let unproven = unproven(t);
+            ("posted_keys", format!("clicked {name:?} and {}{unproven}", what.strip_suffix(&unproven).unwrap_or(&what)))
+        };
         match &req.kind {
             ActionKind::Invoke | ActionKind::Toggle | ActionKind::Select => {
                 let (tier, done) = act(at, click())?;
                 // What else it says: that a window opened, or that the click may have been lost.
                 Ok((tier, format!("clicked {name:?}{}", done.find("; ").map_or("", |from| &done[from..]))))
+            }
+            ActionKind::TypeText { text } | ActionKind::PasteText { text, .. } if text.is_empty() => {
+                fail(ErrorCode::InvalidRequest, "nothing to type")
             }
             ActionKind::TypeText { .. } | ActionKind::PasteText { .. } | ActionKind::Hotkey { .. } => {
                 act(at, click())?;
@@ -1030,10 +1082,18 @@ impl Engine {
                 Ok(typed(done))
             }
             ActionKind::SetValue { value, submit } => {
+                let key = |keys: &[&str]| ActionKind::Hotkey { keys: keys.iter().map(ToString::to_string).collect() };
                 act(at, click())?;
-                act(ElementTarget::Focused, ActionKind::Hotkey { keys: vec!["cmd".into(), "a".into()] })?;
-                act(ElementTarget::Focused, ActionKind::PasteText { text: value.clone(), submit: *submit })?;
-                Ok(typed(format!("typed {value:?} over what was there")))
+                act(ElementTarget::Focused, key(&["cmd", "a"]))?;
+                if value.is_empty() {
+                    act(ElementTarget::Focused, key(&["delete"]))?;
+                    if *submit {
+                        act(ElementTarget::Focused, key(&["enter"]))?;
+                    }
+                } else {
+                    act(ElementTarget::Focused, ActionKind::PasteText { text: value.clone(), submit: *submit })?;
+                }
+                Ok(typed(format!("typed {} chars over what was there", value.chars().count())))
             }
             ActionKind::Click { .. } | ActionKind::Scroll { .. } | ActionKind::Move => {
                 let (tier, done) = act(at, req.kind.clone())?;
@@ -1210,7 +1270,7 @@ impl Engine {
                 };
                 if no_element && (office::kit(t.pid) == office::Kit::Gtk || draws_its_own()) {
                     office::type_blind(t, text, matches!(req.kind, ActionKind::PasteText { submit: true, .. }))?;
-                    return Ok(("posted_keys", format!("typed {} chars", text.chars().count())));
+                    return Ok(("posted_keys", format!("typed {} chars{}", text.chars().count(), unproven(t))));
                 }
                 let (mut el, what) = if no_element {
                     take_keyboard(t)?;
@@ -1463,12 +1523,14 @@ impl Engine {
             return fail(ErrorCode::Unsupported, "only windows can be captured: pass hwnd or window");
         }
         let win = self.image_window(hwnd)?;
-        // Only a sheet is part of its window. A dialog that hangs on it is a window of its own; with both in one image, no
-        // point of the image would be where the agent takes it to be.
-        let has_sheet = self.target(hwnd).is_ok_and(|t| {
-            t.root.elements("AXChildren").unwrap_or_default().iter().any(|c| c.text("AXRole").as_deref() == Some("AXSheet"))
-        });
-        let image = screen::capture(win.id, !has_sheet)
+        // A dialog that hangs on a window is a window of its own; with both in one image, no point of the image would be where
+        // the agent takes it to be. A sheet, a drawer and a popover are part of the window, and are listed in it.
+        let is_part = |role: &str| matches!(role, "AXSheet" | "AXDrawer" | "AXPopover");
+        let has_part = self.ledger.latest(hwnd).is_some_and(|s| s.nodes.iter().any(|n| n.role == "Popover"))
+            || self.target(hwnd).is_ok_and(|t| {
+                t.root.elements("AXChildren").unwrap_or_default().iter().any(|c| c.text("AXRole").as_deref().is_some_and(is_part))
+            });
+        let image = screen::capture(win.id, !has_part)
             .map_err(|e| RpcError::new(ErrorCode::CaptureFailed, format!("could not capture the window: {e}")))?;
         let bytes = encode(&image, req.format, req.quality).map_err(|e| RpcError::new(ErrorCode::CaptureFailed, e))?;
         let payload = ResponsePayload::Capture {
@@ -2609,23 +2671,17 @@ fn submit_field(t: &Target, el: &Ax) -> Done<()> {
 
 // ── menus and windows ───────────────────────────────────────────────────────────────────────
 
-/// Whether a listing gives an agent nothing to work with: next to the window's own buttons and title at most two things
-/// with a name. GTK apps, games and programs that draw their own controls are like that.
-fn names_nothing(nodes: &[UiNode], title: &str) -> bool {
-    let own = |n: &&UiNode| {
-        let held = n.value.as_deref().unwrap_or(&n.name);
-        n.depth > 0 && !held.is_empty() && held != title
-            && !(n.role == "Button" && ["Close window", "Zoom window", "Minimize window"].contains(&n.name.as_str()))
-    };
-    nodes.iter().filter(own).take(3).count() < 3
-}
-
 /// What the listing says of a text that was read from the image.
 const SEEN: &str = "picture";
 const SEEN_ROUGHLY: &str = "picture, read roughly";
 
 fn is_seen(n: &UiNode) -> bool {
     matches!(n.class_name.as_deref(), Some(SEEN | SEEN_ROUGHLY))
+}
+
+/// What is said of keys that went to an app that names no controls.
+fn unproven(t: &Target) -> String {
+    format!("; {} names no controls, so look at a picture of it", t.name)
 }
 
 fn seen_node(seen: reading::Seen, rough: bool, index: usize, window: Rect) -> UiNode {
@@ -2669,6 +2725,20 @@ fn is_name_box(t: &Target, el: &Ax) -> bool {
 fn is_window(t: &Target, window: &Ax) -> bool {
     let is_target = |w: &Ax| w.window_id().is_some_and(|id| u64::from(id) == t.hwnd);
     is_target(window) || window.text("AXRole").as_deref() == Some("AXSheet") && window.element("AXParent").is_some_and(|p| is_target(&p))
+        || is_box_on(t, window)
+}
+
+/// Whether a window is only a part of another one that its app draws on top: the field in which a name is changed, or the
+/// list below a box. It has no title and no button to close it, and lies within the other one.
+fn is_box_on(t: &Target, window: &Ax) -> bool {
+    let within = |r: Rect| {
+        let place = intersect(r, t.rect);
+        !r.is_empty() && place.width * 10 >= r.width * 9 && place.height * 10 >= r.height * 9 && r.width * 2 < t.rect.width * 3 / 2
+    };
+    window.window_id().is_some_and(|id| u64::from(id) != t.hwnd)
+        && window.text("AXTitle").is_none_or(|title| title.is_empty())
+        && window.element("AXCloseButton").is_none()
+        && window.rect().is_some_and(within)
 }
 
 /// Make the window the one that gets keys inside its app, without bringing the app forward.
@@ -3033,12 +3103,21 @@ fn holds_text(engine: &mut Engine, hwnd: u64, text: &str, gone: bool) -> Done<bo
     if engine.ledger.latest(hwnd).is_none() {
         engine.refresh(&whole(hwnd))?;
         let snap = engine.ledger.latest(hwnd).expect("just published");
-        return look(&snap.nodes, snap.truncated);
+        let found = look(&snap.nodes, snap.truncated)?;
+        let read_roughly = |n: &UiNode| n.class_name.as_deref() == Some(SEEN_ROUGHLY);
+        if found || !gone || !(roles::names_nothing(&snap.nodes, &snap.title) || snap.nodes.iter().any(read_roughly)) {
+            return Ok(found);
+        }
     }
     let t = engine.target(hwnd)?;
     let scope = ObserveScope { max_nodes: 5_000, max_depth: 64, include_offscreen: true, traverse_document: true };
-    let walked = engine.walk(&t, scope)?;
+    let mut walked = Engine::walk_from(&t, scope, None)?;
+    let sure = engine.add_seen(&t, scope, &mut walked)?;
     let found = look(&walked.0, walked.2)?;
+    // Not to find a text in an image that could not be read well does not mean that it is gone.
+    if gone && !found && !sure {
+        return Ok(true);
+    }
     // Only the look that ends the wait is kept, for the labels of the next step. A listing for each look would soon push
     // out those whose tokens agents still hold, of other windows too.
     if found != gone {
