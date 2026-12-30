@@ -2586,6 +2586,8 @@ fn keys_to(t: &Target, el: &Ax) -> Done<()> {
             // A browser brings itself to the front when its address field is given the focus, but not for a click into it.
             let own_field = office::kit(t.pid) == office::Kit::Chromium && keys::is_text_field(&el.text("AXRole").unwrap_or_default()) && !in_page(el);
             if own_field {
+                // A click that comes before the browser knows that it is active makes it come to the front for real.
+                wait_for(1_000, || t.app.flag("AXFrontmost") == Some(true));
                 // The first click after the browser became active can take a while, or be lost.
                 for _ in 0..2 {
                     if ready() || click_on(t, el, None, MouseButton::Left, 1).is_ok() && wait_for(700, ready) {
