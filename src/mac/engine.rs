@@ -957,6 +957,28 @@ impl Engine {
         })
     }
 
+    /// The control that is meant, unless a sheet lies over it. A person could not reach it then either, and its app would still
+    /// take the act: into the document that the sheet asks about.
+    fn reachable(&mut self, t: &Target, target: &ElementTarget) -> Done<(Ax, UiNode)> {
+        let (el, node) = self.locate(t, target)?;
+        let is_sheet = |el: &Ax| el.text("AXRole").as_deref() == Some("AXSheet");
+        let Some(sheet) = t.root.elements("AXChildren").unwrap_or_default().into_iter().find(is_sheet) else { return Ok((el, node)) };
+        let inside = std::iter::successors(Some(el.clone()), |e| e.element("AXParent")).take(64).any(|e| is_sheet(&e));
+        if inside {
+            return Ok((el, node));
+        }
+        let asks = sheet
+            .elements("AXChildren")
+            .unwrap_or_default()
+            .iter()
+            .filter(|c| c.text("AXRole").as_deref() == Some("AXStaticText"))
+            .find_map(|c| c.text("AXValue").filter(|v| !v.trim().is_empty()));
+        Err(RpcError::new(ErrorCode::InvalidRequest, match asks {
+            Some(asks) => format!("a dialog lies over {:?} and has to be answered first: {asks:?}; nothing was done", node.name),
+            None => format!("a dialog lies over {:?} and has to be answered first; nothing was done", node.name),
+        }))
+    }
+
     fn act_on(&mut self, t: &Target, req: &ActRequest) -> Done<(&'static str, String)> {
         let no_element = matches!(req.target, ElementTarget::Focused);
         match &req.kind {
@@ -973,7 +995,7 @@ impl Engine {
                         done => done,
                     };
                 }
-                let (el, node) = self.locate(t, &req.target)?;
+                let (el, node) = self.reachable(t, &req.target)?;
                 if let Some(done) = office_press(t, &el, 1) {
                     return done;
                 }
@@ -996,7 +1018,7 @@ impl Engine {
                 }
             }
             ActionKind::Select => {
-                let (el, node) = outer(t, self.locate(t, &req.target)?, &["AXRow"])?;
+                let (el, node) = outer(t, self.reachable(t, &req.target)?, &["AXRow"])?;
                 if let Some(done) = office_press(t, &el, 1) {
                     return done;
                 }
@@ -1012,7 +1034,7 @@ impl Engine {
                     click(t, t.spot(at)?, *button, *count)
                 }
                 _ => {
-                    let (el, _) = self.locate(t, &req.target)?;
+                    let (el, _) = self.reachable(t, &req.target)?;
                     if *button == MouseButton::Left && let Some(done) = office_press(t, &el, *count) {
                         return done;
                     }
@@ -1032,7 +1054,7 @@ impl Engine {
             }
             ActionKind::Expand | ActionKind::Collapse => {
                 let open = matches!(req.kind, ActionKind::Expand);
-                let (el, node) = outer(t, self.locate(t, &req.target)?, &["AXRow", "AXComboBox"])?;
+                let (el, node) = outer(t, self.reachable(t, &req.target)?, &["AXRow", "AXComboBox"])?;
                 let flags = ["AXDisclosing", "AXExpanded"];
                 // Only what the element names is a state, and only what it lets one set can be set: Chrome answers for
                 // every control, and both Chrome and AppKit accept a value that they then drop.
@@ -1076,11 +1098,11 @@ impl Engine {
                 Ok(("ax_scroll", format!("scrolled {:?} into view", node.name)))
             }
             ActionKind::SetRangeValue { value } => {
-                let (el, node) = self.locate(t, &req.target)?;
+                let (el, node) = self.reachable(t, &req.target)?;
                 set_range(t, &el, &node, *value)
             }
             ActionKind::SetValue { value, submit } => {
-                let (el, node) = self.locate(t, &req.target)?;
+                let (el, node) = self.reachable(t, &req.target)?;
                 let (el, node) = outer(t, (only_field(&el).unwrap_or(el), node), &["AXComboBox"])?;
                 if office::kit(t.pid) == office::Kit::Office && office::is_cell(&el) && office::in_sheet(t) {
                     return Ok(("posted_keys", office::fill(t, &el, value)?));
@@ -1100,7 +1122,7 @@ impl Engine {
                 }
                 if office::kit(t.pid) == office::Kit::Office {
                     office::go_where_asked(t, false)?;
-                    let cell = if no_element { None } else { Some(self.locate(t, &req.target)?.0) };
+                    let cell = if no_element { None } else { Some(self.reachable(t, &req.target)?.0) };
                     let submit = matches!(req.kind, ActionKind::PasteText { submit: true, .. });
                     if cell.as_ref().is_none_or(office::is_cell)
                         && let Some(done) = office::type_text(t, cell.as_ref(), text, submit)?
@@ -1138,7 +1160,7 @@ impl Engine {
                     keyboard_pid(t, Some(&el))?;
                     (el, "the focused field".to_string())
                 } else {
-                    let (el, node) = outer(t, self.locate(t, &req.target)?, &["AXComboBox"])?;
+                    let (el, node) = outer(t, self.reachable(t, &req.target)?, &["AXComboBox"])?;
                     (el, format!("{:?}", node.name))
                 };
                 let submit = matches!(req.kind, ActionKind::PasteText { submit: true, .. });
@@ -2563,9 +2585,18 @@ fn keys_to(t: &Target, el: &Ax) -> Done<()> {
         if make_key(t) {
             // A browser brings itself to the front when its address field is given the focus, but not for a click into it.
             let own_field = office::kit(t.pid) == office::Kit::Chromium && keys::is_text_field(&el.text("AXRole").unwrap_or_default()) && !in_page(el);
-            if !own_field || click_on(t, el, None, MouseButton::Left, 1).is_err() {
-                let _ = el.set("AXFocused", &Cf::bool(true));
+            if own_field {
+                // The first click after the browser became active can take a while, or be lost.
+                for _ in 0..2 {
+                    if ready() || click_on(t, el, None, MouseButton::Left, 1).is_ok() && wait_for(700, ready) {
+                        front_look();
+                        return Ok(());
+                    }
+                }
+                front_look();
+                return Err(RpcError::new(ErrorCode::FocusNotVerified, "the field did not take the keyboard; nothing was typed").retryable(true));
             }
+            let _ = el.set("AXFocused", &Cf::bool(true));
             let done = wait_for(300, ready);
             front_look();
             if done {
