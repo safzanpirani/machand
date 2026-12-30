@@ -2528,6 +2528,9 @@ pub(super) fn take_keyboard(t: &Target) -> Done<()> {
     let active = || t.app.flag("AXFrontmost") == Some(true);
     let deaf = behind && !active() && matches!(office::kit(t.pid), office::Kit::Office | office::Kit::Gtk);
     if !deaf && has_keyboard(t) || behind && make_key(t) && wait_for(300, || has_keyboard(t) && (!deaf || active())) {
+        if behind && office::kit(t.pid) == office::Kit::Office {
+            office::gets_keys(t.pid);
+        }
         return Ok(());
     }
     let other = t.app.element("AXFocusedWindow").filter(|w| !is_window(t, w)).and_then(|w| w.text("AXTitle")).filter(|w| !w.is_empty());

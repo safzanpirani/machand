@@ -307,8 +307,85 @@ pub(super) fn sheet_keys(t: &Target, chord: Chord) -> Option<Done<()>> {
     if sheet_tabs(t).is_empty() {
         return None;
     }
+    if had_keys(t.pid) {
+        let tabs = sheet_tabs(t);
+        let at = tabs.iter().position(|tab| tab.flag("AXSelected") == Some(true))?;
+        // At the last sheet the keys do nothing either.
+        let Some(tab) = (if next { tabs.get(at + 1) } else { at.checked_sub(1).and_then(|n| tabs.get(n)) }) else { return Some(Ok(())) };
+        return Some(show_sheet(t, tab).map(|_| ()));
+    }
     let item = sheet_command(t, next)?;
     Some(turn(t, Some(&item), chord))
+}
+
+/// The LibreOffice processes that were given keys in the background.
+static KEYED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+pub(super) fn gets_keys(pid: i32) {
+    let mut keyed = KEYED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !keyed.contains(&pid) {
+        keyed.push(pid);
+    }
+}
+
+fn had_keys(pid: i32) -> bool {
+    KEYED.lock().unwrap_or_else(PoisonError::into_inner).contains(&pid)
+}
+
+/// Choose a sheet in the dialog "Go to Sheet" and confirm it. False: that failed, and no dialog is open.
+fn by_dialog(t: &Target, name: &str) -> bool {
+    // The command stands first among those for the next and the previous sheet.
+    let command = sheet_command(t, true)
+        .and_then(|next| next.element("AXParent"))
+        .and_then(|menu| menu.elements("AXChildren").ok())
+        .and_then(|items| items.into_iter().next());
+    let windows = || t.app.elements("AXWindows").unwrap_or_default();
+    let before = windows();
+    // The command goes to the window of the app that has the keyboard, which can be another document.
+    let Some(command) = command.filter(|_| take_keyboard(t).is_ok()) else { return false };
+    if command.perform("AXPress").is_err() {
+        return false;
+    }
+    let mut dialog = None;
+    wait_for(1_500, || {
+        dialog = windows().into_iter().find(|w| !before.contains(w));
+        dialog.is_some()
+    });
+    let Some(dialog) = dialog else { return false };
+    let mut entry = None;
+    wait_for(600, || {
+        entry = inside(&dialog, 6, &|el, role| role == "AXMenuItem" && el.text("AXTitle").as_deref() == Some(name));
+        entry.is_some()
+    });
+    // The entry takes the selection without saying so. Whether the sheet came is seen by the sheet itself.
+    let chosen = entry.is_some_and(|entry| entry.set("AXSelected", &Cf::bool(true)).is_ok());
+    let button = |attribute: &str, title: &str| {
+        dialog.element(attribute).or_else(|| inside(&dialog, 4, &|el, role| role == "AXButton" && el.text("AXTitle").as_deref() == Some(title)))
+    };
+    let pressed = chosen && button("AXDefaultButton", "OK").is_some_and(|ok| ok.perform("AXPress").is_ok());
+    if pressed {
+        // Nothing is asked while the old sheet goes away.
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    // The app goes on naming the window for a while after it closed, so the screen is asked.
+    let id = dialog.window_id();
+    let gone = || id.is_none_or(|id| screen::window(id).is_none_or(|w| !w.on_screen));
+    if !wait_for(if pressed { 1_000 } else { 0 }, gone) {
+        if let Some(cancel) = button("AXCancelButton", "Cancel").or_else(|| dialog.element("AXCloseButton")) {
+            let _ = cancel.perform("AXPress");
+        }
+        wait_for(600, gone);
+        return false;
+    }
+    pressed
+}
+
+/// The first element inside `el` that `is` accepts, nearest first.
+fn inside(el: &Ax, depth: u8, is: &dyn Fn(&Ax, &str) -> bool) -> Option<Ax> {
+    let children = el.elements("AXChildren").unwrap_or_default();
+    children.iter().find(|child| is(child, &role(child))).cloned().or_else(|| {
+        if depth == 0 { None } else { children.iter().find_map(|child| inside(child, depth - 1, is)) }
+    })
 }
 
 /// Show another sheet. Its tab takes no press, so the keys for the next and the previous sheet go there.
@@ -322,6 +399,22 @@ pub(super) fn show_sheet(t: &Target, tab: &Ax) -> Done<(&'static str, String)> {
     };
     if to == from {
         return Ok(("posted_keys", format!("{name:?} was already the sheet that shows")));
+    }
+    // LibreOffice 26.8 that was given keys crashes at nearly every change of the sheet by the commands below (6 of 7). When its
+    // dialog for going to a sheet was confirmed about a second before, it did not in 280 changes. Why is not known, and
+    // cancelling the dialog does not help. The dialog may or may not change the sheet itself, so that is looked at.
+    if had_keys(t.pid) {
+        by_dialog(t, &name);
+        release(t);
+        // Asked also when the dialog left in doubt what came of it: a step by the commands from there would go too far. The
+        // tabs are late to tell, so the name of the sheet counts too: it ends with the word on the tab.
+        let there = || {
+            table(t).and_then(|sheet| sheet.text("AXTitle")).is_some_and(|title| title == name || title.ends_with(&format!(" {name}")))
+                || sheet_tabs(t).iter().any(|tab| shown(tab) && tab.text("AXTitle").as_deref() == Some(name.as_str()))
+        };
+        if wait_for(1_000, there) {
+            return Ok(("ax_press", format!("the sheet {name:?} shows")));
+        }
     }
     let command = sheet_command(t, to > from);
     for _ in 0..to.abs_diff(from) {
