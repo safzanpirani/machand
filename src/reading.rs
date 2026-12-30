@@ -260,8 +260,8 @@ mod tests {
 
     #[test]
     fn a_table_reads_row_by_row() {
-        let read = in_rows(vec![seen("73.10", 300, 21, 30), seen("Old Canal", 80, 19, 60), seen("Date", 10, 0, 30), seen("09/11/26", 10, 20, 50), seen("Num", 80, 1, 30)]);
-        assert_eq!(read.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["Date", "Num", "09/11/26", "Old Canal", "73.10"]);
+        let read = in_rows(vec![seen("12.50", 300, 21, 30), seen("Paper mill", 80, 19, 60), seen("Date", 10, 0, 30), seen("04/01/26", 10, 20, 50), seen("Num", 80, 1, 30)]);
+        assert_eq!(read.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["Date", "Num", "04/01/26", "Paper mill", "12.50"]);
     }
 
     /// Black bars of letters on white: `ink` are the columns that hold any, `line` one that is grey from top to bottom.
@@ -274,29 +274,29 @@ mod tests {
 
     #[test]
     fn cells_that_come_as_one_line_are_taken_apart() {
-        let words = [("GNC-514".to_string(), Rect::new(0, 0, 60, 20)), ("Orchard".into(), Rect::new(62, 0, 50, 20)), ("&".into(), Rect::new(113, 0, 12, 20))];
+        let words = [("INV-514".to_string(), Rect::new(0, 0, 60, 20)), ("Orchard".into(), Rect::new(62, 0, 50, 20)), ("&".into(), Rect::new(113, 0, 12, 20))];
         let cut = |ink: &[std::ops::Range<u32>], line| {
             let rgba = drawn(130, ink, line);
-            apart(Pixels { width: 130, height: 20, rgba: &rgba }, &words, "GNC-514 Orchard &", Rect::new(0, 0, 130, 20)).into_iter().map(|t| t.text).collect::<Vec<_>>()
+            apart(Pixels { width: 130, height: 20, rgba: &rgba }, &words, "INV-514 Orchard &", Rect::new(0, 0, 130, 20)).into_iter().map(|t| t.text).collect::<Vec<_>>()
         };
         // A wide gap after the number, a space after the name.
-        assert_eq!(cut(&[0..52, 68..110, 116..125], None), ["GNC-514", "Orchard &"]);
+        assert_eq!(cut(&[0..52, 68..110, 116..125], None), ["INV-514", "Orchard &"]);
         // Only spaces.
-        assert_eq!(cut(&[0..58, 64..110, 116..125], None), ["GNC-514 Orchard &"]);
+        assert_eq!(cut(&[0..58, 64..110, 116..125], None), ["INV-514 Orchard &"]);
         // The line of a grid in a gap no wider than a space.
-        assert_eq!(cut(&[0..58, 64..110, 116..125], Some(61)), ["GNC-514", "Orchard &"]);
+        assert_eq!(cut(&[0..58, 64..110, 116..125], Some(61)), ["INV-514", "Orchard &"]);
     }
 
     #[test]
     fn a_text_is_pressed_only_where_it_still_stands() {
-        let now = [seen("GNC-512", 10, 20, 50), seen("GNC-518", 10, 40, 50), seen("Finish", 200, 0, 40)];
+        let now = [seen("INV-512", 10, 20, 50), seen("INV-518", 10, 40, 50), seen("Finish", 200, 0, 40)];
         let find = |before: &[Seen], text, rect| find_again(&now, before, text, rect);
         // Another row has come to that place.
-        assert_eq!(find(&[], "GNC-514", Rect::new(10, 20, 50, 12)), None);
+        assert_eq!(find(&[], "INV-514", Rect::new(10, 20, 50, 12)), None);
         // It moved, and there is only one.
-        assert_eq!(find(&[seen("GNC-518", 10, 90, 50)], "GNC-518", Rect::new(10, 90, 50, 12)), Some(&now[1]));
+        assert_eq!(find(&[seen("INV-518", 10, 90, 50)], "INV-518", Rect::new(10, 90, 50, 12)), Some(&now[1]));
         // There were two, so this may be the other one.
-        assert_eq!(find(&[seen("GNC-518", 10, 90, 50), seen("GNC-518", 10, 40, 50)], "GNC-518", Rect::new(10, 90, 50, 12)), None);
+        assert_eq!(find(&[seen("INV-518", 10, 90, 50), seen("INV-518", 10, 40, 50)], "INV-518", Rect::new(10, 90, 50, 12)), None);
         // Read a little differently.
         assert_eq!(find(&[], "Finisn", Rect::new(201, 1, 40, 12)), Some(&now[2]));
         // Two of them, and neither at the old place.
@@ -306,11 +306,11 @@ mod tests {
 
     #[test]
     fn a_date_of_one_row_is_not_that_of_the_row_that_was_scrolled_there() {
-        let row = |number: &str, y| [seen("09/11/26", 10, y, 50), seen(number, 80, y, 50)];
-        let before = row("GNC-514", 90);
-        let find = |now: &[Seen]| find_again(now, &before, "09/11/26", before[0].rect).is_some();
-        assert!(find(&row("GNC-514", 40)));
-        assert!(!find(&row("GNC-630", 40)));
+        let row = |number: &str, y| [seen("04/01/26", 10, y, 50), seen(number, 80, y, 50)];
+        let before = row("INV-514", 90);
+        let find = |now: &[Seen]| find_again(now, &before, "04/01/26", before[0].rect).is_some();
+        assert!(find(&row("INV-514", 40)));
+        assert!(!find(&row("INV-630", 40)));
     }
 
     #[test]
@@ -339,16 +339,16 @@ mod tests {
                 let c = if ink { 0 } else { 255 };
                 [c, c, c, 255]
             }).collect();
-            let mut seen = Seen::new("3,088.25", Rect::new(39, 0, 30, 20));
+            let mut seen = Seen::new("2,140.75", Rect::new(39, 0, 30, 20));
             mend(Pixels { width: 80, height: 20, rgba: &rgba }, &mut seen);
             (seen.text, seen.rect.x)
         };
-        assert_eq!(with(None), ("3,088.25".into(), 39));
-        assert_eq!(with(Some((30..37, 9..11))), ("-3,088.25".into(), 30));
+        assert_eq!(with(None), ("2,140.75".into(), 39));
+        assert_eq!(with(Some((30..37, 9..11))), ("-2,140.75".into(), 30));
         // The line under a field, a dot, and a letter of another text.
-        assert_eq!(with(Some((30..37, 17..19))).0, "3,088.25");
-        assert_eq!(with(Some((34..36, 9..11))).0, "3,088.25");
-        assert_eq!(with(Some((30..37, 4..16))).0, "3,088.25");
+        assert_eq!(with(Some((30..37, 17..19))).0, "2,140.75");
+        assert_eq!(with(Some((34..36, 9..11))).0, "2,140.75");
+        assert_eq!(with(Some((30..37, 4..16))).0, "2,140.75");
     }
 
     #[test]
