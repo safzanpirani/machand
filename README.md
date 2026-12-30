@@ -187,6 +187,25 @@ On a MacBook Pro with M1 Max and macOS 27.2, 2026-12-23, version 0.1.1. The firs
 
 In 3 of the 16 TextEdit runs the front window was not back after 0.6 seconds. Large windows take longer than the example app.
 
+## Compared with other tools
+
+[Cua Driver Bench](https://github.com/trycua/cua/tree/main/libs/cua-driver-bench) is a benchmark by the makers of cua-driver. An agent works in Mac apps while a simulated person types in the window in front. A run counts here when the task is done and the person noticed nothing: no other window came forward and no key went astray.
+
+On 29 and 30 December 2026 I gave ten of its tasks to Claude Sonnet 5.5, five times with each tool, on a MacBook Pro with M1 Max and macOS 27.2. The agent had six minutes and 45 turns.
+
+| Tool | One app, 5 tasks | Several apps, 3 tasks | Pointing at things, 2 tasks | Median time, one app |
+|---|---|---|---|---|
+| machand 0.7.0 | 24 of 25 | 9 of 15 | 10 of 10 | 13 s |
+| machand 0.4.0, before I had seen the tasks | 4 of 15 | 0 of 3 | 0 of 6 | |
+| [cua-driver](https://github.com/trycua/cua) 0.88.1 | 22 of 25 | 1 of 15 | 10 of 10 | 23 s |
+| [Hush](https://github.com/OgnjenAdzic28/hush) 0.10.0, which opens the apps itself | 24 of 25 | 5 of 10 | not run | 14 s |
+| Hush 0.10.0, with the apps already open | 3 of 25 | 6 of 15 | 0 of 10 | 13 s |
+| [agent-desktop](https://github.com/vercel-labs/agent-desktop) 1.4.1 | 7 of 25 | 0 of 15 | 6 of 10 | 22 s |
+
+I repaired machand with these tasks in front of me, and nobody did that for the other tools. The second row shows where it started. One task with a mail app, a spreadsheet and GnuCash never passed. The bookkeeping was right in three of its five runs, the spreadsheet in none. Hush can work on a virtual display of its own, so it matters whether the apps are open already.
+
+The agent did not use machand's commands directly. It had the `computer` tool of [fleet](https://github.com/safzanpirani/fleet), which sends several steps in one call and shows what changed.
+
 ## Build
 
 ```sh
