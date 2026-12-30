@@ -1083,8 +1083,15 @@ impl Engine {
             }
             ActionKind::SetValue { value, submit } => {
                 let key = |keys: &[&str]| ActionKind::Hotkey { keys: keys.iter().map(ToString::to_string).collect() };
-                act(at, click())?;
-                act(ElementTarget::Focused, key(&["cmd", "a"]))?;
+                // The shortcut for everything differs from one of these apps to the next.
+                if office::kit(t.pid) == office::Kit::Gtk {
+                    act(at, click())?;
+                    act(ElementTarget::Focused, key(&["end"]))?;
+                    act(ElementTarget::Focused, key(&["shift", "home"]))?;
+                } else {
+                    act(at, ActionKind::Click { button: MouseButton::Left, count: 3 })?;
+                    std::thread::sleep(Duration::from_millis(60));
+                }
                 if value.is_empty() {
                     act(ElementTarget::Focused, key(&["delete"]))?;
                     if *submit {
@@ -1395,6 +1402,9 @@ impl Engine {
                         aim(t, &el, None)?.0
                     }
                 };
+                if office::kit(t.pid) == office::Kit::Gtk {
+                    input::enter(&spot);
+                }
                 input::scroll(spot, *delta_x, *delta_y).map_err(|e| RpcError::new(ErrorCode::Unsupported, e))?;
                 Ok(("posted_scroll", format!("scrolled ({delta_x}, {delta_y})")))
             }
@@ -2054,15 +2064,19 @@ fn click(t: &Target, spot: input::Spot, button: MouseButton, count: u8) -> Done<
         return Err(RpcError::new(ErrorCode::Unsupported, "LibreOffice takes a click only from the real pointer; nothing was clicked")
             .hint("use a menu command or a key"));
     }
-    // GTK takes the first click on a window that is not active as the wish to bring the app to the front, and does nothing
-    // else with it.
-    let active = || t.app.flag("AXFrontmost") == Some(true) && has_keyboard(t);
+    // GTK takes the first click in an app that is not active as the wish to bring the app to the front, and does nothing
+    // else with it. In an active one it gives the keyboard to the window itself, and going from window to window for it
+    // would make the app inactive for a moment.
+    let active = || t.app.flag("AXFrontmost") == Some(true);
     let mut ignored = "";
     if office::kit(t.pid) == office::Kit::Gtk && t.window().is_some() && screen::front_pid() != Some(t.pid) && !active() {
         make_key(t);
         if !wait_for(300, active) {
             ignored = "; the window did not become active, so the app may have ignored it";
         }
+    }
+    if office::kit(t.pid) == office::Kit::Gtk {
+        input::enter(&spot);
     }
     front_use(spot.pid);
     input::click(spot, button, count).map_err(|e| RpcError::new(ErrorCode::Unsupported, e))?;

@@ -18,6 +18,7 @@ unsafe extern "C" {
     fn CGEventCreateKeyboardEvent(source: CFTypeRef, key: u16, down: bool) -> CFTypeRef;
     fn CGEventCreateScrollWheelEvent2(source: CFTypeRef, units: u32, n: u32, dy: i32, dx: i32, dz: i32) -> CFTypeRef;
     fn CGEventSetIntegerValueField(event: CFTypeRef, field: u32, value: i64);
+    fn CGEventSetType(event: CFTypeRef, kind: u32);
     fn CGEventSetFlags(event: CFTypeRef, flags: u64);
     fn CGEventSetLocation(event: CFTypeRef, at: CGPoint);
     fn CGEventKeyboardSetUnicodeString(event: CFTypeRef, len: usize, text: *const u16);
@@ -310,6 +311,19 @@ fn mouse(spot: &Spot, (kind, button): (u32, u32), clicks: i64, subtype: i64) -> 
 }
 
 /// Click a point of a window without moving the pointer or raising the window.
+/// Tell an app that the pointer came into a window. GTK gives a click to the window that the pointer entered last, as long as
+/// that lies below the point too, whichever window the click names: for a dialog that is the window behind it.
+pub fn enter(spot: &Spot) {
+    /// NX_MOUSEENTERED, for which CoreGraphics has no name.
+    const ENTERED: u32 = 8;
+    let Ok(calls) = window_calls() else { return };
+    let Some(event) = (unsafe { Cf::owned(CGEventCreateMouseEvent(std::ptr::null(), 5, spot.screen, 0)) }) else { return };
+    unsafe { CGEventSetType(event.raw(), ENTERED) };
+    spot.address(&event, calls);
+    post(spot.pid, &event);
+    pause(20);
+}
+
 pub fn click(spot: Spot, button: MouseButton, count: u8) -> Result<(), String> {
     let (down, up, number) = match button {
         MouseButton::Left => (1, 2, 0),

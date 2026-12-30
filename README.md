@@ -55,7 +55,7 @@ A name that does not exist gets an error with the names that do: `"code":"not_fo
 - Dragging something to another place in the same window: a row of a list, a slider, a shape in a drawing. A row that is dropped on another row of its list takes the place of that row.
 - Running menu bar commands by their path, such as File > New, without opening the menu. This also works in an app that has no window open.
 - Filling LibreOffice sheets: `set_value` on a cell by its address, or text with Tab and Return. It reads the cell back, and says so when the cell shows something else than what was typed.
-- Typing and clicking in GTK apps such as GnuCash. They name no controls, so the agent works by picture there.
+- Reading windows whose app names none of its controls, such as GnuCash, Inkscape, Godot and many games. machand reads the text in the picture of the window and lists each text with its place, so an agent can click it or type at it by its name. Before a click it looks whether the text still stands there. The reading happens on the Mac, with the text recognition of macOS, and takes 0.3 to 0.6 seconds.
 - Opening addresses in Chrome and other Chromium browsers without bringing them to the front.
 - Reading typed text and the values it set in fields, boxes and sliders back before it reports success, where the app tells them. When it cannot tell what happened, it says so.
 - Pictures of a single window as JPEG or PNG, for what has no controls.
@@ -75,7 +75,8 @@ A name that does not exist gets an error with the names that do: `"code":"not_fo
 - Menu bar items that macOS hides behind its overflow button are not readable.
 - Rows that are scrolled out of sight are left out of a reading. Ask with `"include_offscreen":true` for all of them.
 - `observe` stops after `max_nodes` controls (600, or up to 5000 if you ask for them) and `find` after 5000. Then the answer has `"truncated":true`, and what it does not name may still be in the window.
-- Games and canvases without accessibility have no controls to read. There an agent can only take a picture and click a point.
+- Of a window that names no controls only the texts are listed. For boxes, icons and what is greyed out the agent needs a picture and clicks a point. Of 162 texts in five test windows 158 were read right.
+- After an update macOS needs about 50 seconds to get its text recognition ready. Until then such texts are read in a quicker and rougher way, which mixes up letters and digits. Their `class_name` is then `picture, read roughly` instead of `picture`.
 
 ## Install
 
@@ -160,7 +161,7 @@ Faults in security are reported as described in [SECURITY.md](SECURITY.md).
 
 1. `launchd` keeps `MacHand.app` running in your login session, because macOS ties permissions to an app.
 2. `machand call` sends one JSON request over the socket and prints the JSON answer.
-3. For a reading the daemon walks the window's accessibility tree and leaves out what has no name and no use.
+3. For a reading the daemon walks the window's accessibility tree and leaves out what has no name and no use. When next to nothing in a large window has a name, a second process reads the text in its picture.
 4. Every control gets a number, and the element behind it is remembered.
 5. A step finds its control by number or name. If a name is not in the last reading, the whole window is read once more.
 6. A press uses the accessibility action of the control, or a click event sent to that window if there is none.
