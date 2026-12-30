@@ -46,6 +46,7 @@ pub fn serve() -> Result<(), String> {
     }
     crate::clear_socket(&path)?;
     let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::mac::read::get_ready();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
     Ax::set_default_timeout();
     STARTED.get_or_init(Instant::now);

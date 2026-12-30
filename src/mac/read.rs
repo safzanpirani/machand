@@ -1,0 +1,316 @@
+//! Reads the text in a window's image, for apps that name none of their controls.
+//!
+//! Vision does the reading, in a process of its own for each image. Before its first exact reading, and again now and then,
+//! macOS gets ready for most of a minute. Nobody should wait for that: until it has ended, the rough way answers instead.
+
+use super::cf::{CFTypeRef, Cf};
+use super::screen::{self, CGPair, CGRect, Image};
+use crate::reading::{Pixels, Seen, apart, at_same_place, in_rows, mend};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::{Encode, Encoding, RefEncode, msg_send};
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
+use winhand_proto::geometry::Rect;
+
+/// How long anybody waits for a reading. It needs a third of a second, a large window half of one.
+const PATIENCE: Duration = Duration::from_millis(2_500);
+/// As long as macOS may take to get ready for exact readings.
+const FIRST: Duration = Duration::from_secs(240);
+/// Windows whose last reading is kept.
+const KEPT: usize = 8;
+
+/// `rough`: read in the quick way, which mixes up letters and digits.
+#[derive(Debug, Clone)]
+pub struct Reading {
+    pub texts: Vec<Seen>,
+    pub rough: bool,
+}
+
+struct Last {
+    window: u32,
+    size: (i32, i32),
+    picture: u64,
+    reading: Reading,
+}
+
+static LAST: Mutex<VecDeque<Last>> = Mutex::new(VecDeque::new());
+
+#[derive(Clone, Copy, PartialEq)]
+enum Exact {
+    /// Nobody knows yet whether macOS is ready for it.
+    Untried,
+    /// A first reading is under way.
+    GettingReady,
+    Ready,
+    /// It failed; the rough way answers until then.
+    Later(Instant),
+}
+static EXACT: Mutex<Exact> = Mutex::new(Exact::Untried);
+
+fn set_exact(now: Exact) {
+    *EXACT.lock().unwrap_or_else(PoisonError::into_inner) = now;
+}
+
+/// The text a window shows now, row by row.
+pub fn window(id: u32, rect: Rect) -> Result<Reading, String> {
+    let image = Arc::new(screen::capture(id, true)?);
+    let (picture, size) = (pixels(&image).fingerprint(Rect::new(0, 0, image.width as i32, image.height as i32)), (rect.width, rect.height));
+    let before = {
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = last.iter().position(|l| l.window == id).and_then(|at| last.remove(at)).filter(|l| l.size == size);
+        let exact_is_ready = *EXACT.lock().unwrap_or_else(PoisonError::into_inner) == Exact::Ready;
+        if known.as_ref().is_some_and(|k| k.picture == picture && !(k.reading.rough && exact_is_ready)) {
+            let reading = known.as_ref().expect("just seen").reading.clone();
+            last.extend(known);
+            return Ok(reading);
+        }
+        known
+    };
+    let scale = f64::from(image.width) / f64::from(rect.width.max(1));
+    let (mut texts, rough) = read(&image)?;
+    let print = |r: Rect| {
+        let to = |v: i32| (f64::from(v) * scale) as i32;
+        pixels(&image).fingerprint(Rect::new(to(r.x), to(r.y), to(r.width), to(r.height)))
+    };
+    for t in &mut texts {
+        let to = |v: i32| (f64::from(v) / scale).round() as i32;
+        t.rect = Rect::new(to(t.rect.x), to(t.rect.y), to(t.rect.width).max(1), to(t.rect.height).max(1));
+        // One image is not read exactly like the next, so a text whose part of the image stayed keeps what it said.
+        let old = before.as_ref().filter(|b| b.reading.rough == rough)
+            .and_then(|b| b.reading.texts.iter().find(|o| at_same_place(o.rect, t.rect)));
+        match old {
+            Some(old) if print(old.rect) == old.print => *t = old.clone(),
+            old => {
+                t.id = old.filter(|o| o.text == t.text).map_or_else(|| NEXT.fetch_add(1, Ordering::Relaxed), |o| o.id);
+                t.print = print(t.rect);
+            }
+        }
+    }
+    let reading = Reading { texts: in_rows(texts), rough };
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    last.push_back(Last { window: id, size, picture, reading: reading.clone() });
+    while last.len() > KEPT {
+        last.pop_front();
+    }
+    Ok(reading)
+}
+fn pixels(image: &Image) -> Pixels<'_> {
+    Pixels { width: image.width, height: image.height, rgba: &image.rgba }
+}
+static NEXT: AtomicI32 = AtomicI32::new(1);
+
+// ── the reading process ─────────────────────────────────────────────────────────────────────
+
+fn read(image: &Arc<Image>) -> Result<(Vec<Seen>, bool), String> {
+    if let Some(texts) = exactly(image.clone(), PATIENCE) {
+        return Ok((texts, false));
+    }
+    ask(image, "rough", PATIENCE).map(|texts| (texts, true))
+}
+
+/// Read in the exact way, unless macOS is still getting ready for it. It does that again now and then, and only a reading
+/// that may run to its end gets it done. So nobody waits longer than `patience`, and the reading goes on without them.
+fn exactly(image: Arc<Image>, patience: Duration) -> Option<Vec<Seen>> {
+    let before = {
+        let mut now = EXACT.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*now, Exact::Later(when) if Instant::now() < when) || *now == Exact::GettingReady {
+            return None;
+        }
+        std::mem::replace(&mut *now, Exact::GettingReady)
+    };
+    // While it was quick the last time, another reading need not hold back for this one.
+    if before == Exact::Ready {
+        set_exact(Exact::Ready);
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let read = ask(&image, "exact", FIRST);
+        let now = if read.is_ok() { Exact::Ready } else { Exact::Later(Instant::now() + Duration::from_secs(60)) };
+        // In this order: who gives up below looks once more for the answer.
+        let _ = tx.send(read);
+        set_exact(now);
+    });
+    match rx.recv_timeout(patience) {
+        Ok(read) => read.ok(),
+        Err(_) => {
+            let mut now = EXACT.lock().unwrap_or_else(PoisonError::into_inner);
+            match rx.try_recv() {
+                Ok(read) => read.ok(),
+                Err(_) => {
+                    *now = Exact::GettingReady;
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Have macOS get ready before anybody asks. Once it is, this takes a third of a second.
+pub fn get_ready() {
+    std::thread::spawn(|| exactly(Arc::new(sample()), Duration::ZERO));
+}
+
+/// A word in black on white. Without any text to read, only half of what reads it would be made ready.
+fn sample() -> Image {
+    const READY: [[u8; 7]; 5] = [
+        [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
+        [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
+        [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
+        [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
+    ];
+    let (width, height, dot) = (1200u32, 900u32, 6u32);
+    let mut rgba = vec![255; (width * height * 4) as usize];
+    for (letter, rows) in READY.iter().enumerate() {
+        for (y, row) in (0u32..).zip(rows).flat_map(|(y, row)| (0..dot).map(move |d| (100 + y * dot + d, row))) {
+            for x in (0..5 * dot).filter(|x| row >> (4 - x / dot) & 1 == 1) {
+                let at = ((y * width + 100 + letter as u32 * 6 * dot + x) * 4) as usize;
+                rgba[at..at + 3].fill(0);
+            }
+        }
+    }
+    Image { width, height, rgba }
+}
+
+fn ask(image: &Image, how: &str, patience: Duration) -> Result<Vec<Seen>, String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut child = Command::new(me)
+        .args(["read-image", how])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("the text reader did not start: {e}"))?;
+    let (mut to, mut from) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
+    let (tx, rx) = mpsc::channel();
+    let answer = std::thread::scope(|s| {
+        s.spawn(move || {
+            let _ = to.write_all(&image.width.to_le_bytes())
+                .and_then(|()| to.write_all(&image.height.to_le_bytes()))
+                .and_then(|()| to.write_all(&image.rgba));
+        });
+        s.spawn(move || {
+            let mut text = String::new();
+            let _ = tx.send(from.read_to_string(&mut text).map(|_| text));
+        });
+        let answer = rx.recv_timeout(patience);
+        // Its end also ends both threads.
+        end(&mut child, answer.is_err());
+        answer
+    });
+    let text = answer.map_err(|_| "reading the text took too long")?.map_err(|e| e.to_string())?;
+    serde_json::from_str::<Result<Vec<Seen>, String>>(&text).map_err(|_| "the text reader ended early")?
+}
+
+fn end(child: &mut Child, now: bool) {
+    if now {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
+/// The reading process: an image from stdin, its texts in pixels to stdout.
+pub fn serve(exact: bool) {
+    let mut bytes = Vec::new();
+    let read = match std::io::stdin().read_to_end(&mut bytes) {
+        Ok(_) if bytes.len() > 8 => {
+            let side = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+            let (width, height) = (side(0), side(4));
+            bytes.drain(..8);
+            if bytes.len() == width as usize * height as usize * 4 { recognize(width, height, bytes, exact) } else { Err("the image is not whole".into()) }
+        }
+        _ => Err("no image came".into()),
+    };
+    println!("{}", serde_json::to_string(&read).unwrap_or_default());
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSRange {
+    location: usize,
+    length: usize,
+}
+// SAFETY: the same layout as NSRange in Foundation.
+unsafe impl Encode for NSRange {
+    const ENCODING: Encoding = Encoding::Struct("_NSRange", &[usize::ENCODING, usize::ENCODING]);
+}
+#[repr(C)]
+struct CGImage {
+    _opaque: [u8; 0],
+}
+// SAFETY: only ever used behind a pointer.
+unsafe impl RefEncode for CGImage {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGImage", &[]));
+}
+
+#[link(name = "Vision", kind = "framework")]
+unsafe extern "C" {}
+
+fn recognize(width: u32, height: u32, mut rgba: Vec<u8>, exact: bool) -> Result<Vec<Seen>, String> {
+    let image = screen::cg_image(width, height, &mut rgba)?;
+    let shown = Pixels { width, height, rgba: &rgba };
+    let (w, h) = (f64::from(width), f64::from(height));
+    // Vision counts in parts of the image, from its lower left corner.
+    let pixels = |r: CGRect| {
+        let CGRect { origin: CGPair { a: x, b: y }, size: CGPair { a: width, b: height } } = r;
+        Rect::new((x * w) as i32, ((1.0 - y - height) * h) as i32, (width * w).ceil() as i32, (height * h).ceil() as i32)
+    };
+    autoreleasepool(|_| unsafe {
+        let new = |name| -> Result<Retained<AnyObject>, String> {
+            let class = AnyClass::get(name).ok_or("this macOS reads no text")?;
+            let raw: *mut AnyObject = msg_send![class, new];
+            Retained::from_raw(raw).ok_or_else(|| "the text reader did not start".to_string())
+        };
+        let request = new(c"VNRecognizeTextRequest")?;
+        let _: () = msg_send![&*request, setRecognitionLevel: if exact { 0isize } else { 1 }];
+        // Controls hold codes and amounts as often as words.
+        let _: () = msg_send![&*request, setUsesLanguageCorrection: Bool::NO];
+        let options = new(c"NSDictionary")?;
+        let raw: *mut AnyObject = msg_send![AnyClass::get(c"VNImageRequestHandler").ok_or("this macOS reads no text")?, alloc];
+        let raw: *mut AnyObject = msg_send![raw, initWithCGImage: image.raw().cast::<CGImage>().cast_mut(), options: &*options];
+        let handler = Retained::from_raw(raw).ok_or("the text reader took no image")?;
+        let requests: Retained<AnyObject> = msg_send![AnyClass::get(c"NSArray").ok_or("no arrays")?, arrayWithObject: &*request];
+        let mut error: *mut AnyObject = std::ptr::null_mut();
+        let done: Bool = msg_send![&*handler, performRequests: &*requests, error: &mut error];
+        if !done.as_bool() {
+            return Err(screen::error_text(error));
+        }
+        let lines: Option<Retained<AnyObject>> = msg_send![&*request, results];
+        let Some(lines) = lines else { return Ok(Vec::new()) };
+        let mut found = Vec::new();
+        let count: usize = msg_send![&*lines, count];
+        for i in 0..count {
+            let line: Retained<AnyObject> = msg_send![&*lines, objectAtIndex: i];
+            let best: Retained<AnyObject> = msg_send![&*line, topCandidates: 1usize];
+            let best: Option<Retained<AnyObject>> = msg_send![&*best, firstObject];
+            let Some(best) = best else { continue };
+            let text: Retained<AnyObject> = msg_send![&*best, string];
+            let text = Cf::borrowed(Retained::as_ptr(&text).cast::<c_void>() as CFTypeRef).and_then(|s| s.as_string()).unwrap_or_default();
+            let whole: CGRect = msg_send![&*line, boundingBox];
+            let mut at = 0;
+            let words: Vec<(String, Rect)> = text.split(' ').filter_map(|word| {
+                let range = NSRange { location: at, length: word.encode_utf16().count() };
+                at += range.length + 1;
+                if word.is_empty() {
+                    return None;
+                }
+                let none: *mut *mut AnyObject = std::ptr::null_mut();
+                let part: Option<Retained<AnyObject>> = msg_send![&*best, boundingBoxForRange: range, error: none];
+                let part: CGRect = msg_send![&*part?, boundingBox];
+                Some((word.to_string(), pixels(part)))
+            }).collect();
+            found.extend(apart(shown, &words, &text, pixels(whole)).into_iter().map(|mut part| {
+                mend(shown, &mut part);
+                part
+            }));
+        }
+        found.retain(|t| t.text.chars().any(char::is_alphanumeric));
+        Ok(found)
+    })
+}

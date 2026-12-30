@@ -4,7 +4,7 @@ use super::cf::{CFTypeRef, Cf};
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{Encode, Encoding, class, msg_send};
+use objc2::{Encode, Encoding, class, msg_send, sel};
 use std::ffi::{c_char, c_void};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -12,16 +12,16 @@ use winhand_proto::geometry::{DisplayInfo, Rect, VirtualDesktop};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct CGPair {
-    a: f64,
-    b: f64,
+pub(super) struct CGPair {
+    pub a: f64,
+    pub b: f64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct CGRect {
-    origin: CGPair,
-    size: CGPair,
+pub(super) struct CGRect {
+    pub origin: CGPair,
+    pub size: CGPair,
 }
 
 // SAFETY: the same layout as CGRect in CoreGraphics.
@@ -58,6 +58,7 @@ unsafe extern "C" {
         info: u32,
     ) -> CFTypeRef;
     fn CGContextDrawImage(context: CFTypeRef, rect: CGRect, image: CFTypeRef);
+    fn CGBitmapContextCreateImage(context: CFTypeRef) -> CFTypeRef;
 }
 unsafe extern "C" {
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -361,7 +362,7 @@ pub struct Image {
 const MAX_SIDE: f64 = 2560.0;
 const CAPTURE_WAIT: Duration = Duration::from_secs(4);
 
-fn error_text(error: *mut AnyObject) -> String {
+pub(super) fn error_text(error: *mut AnyObject) -> String {
     if error.is_null() {
         return "no image was returned".into();
     }
@@ -371,8 +372,8 @@ fn error_text(error: *mut AnyObject) -> String {
         .unwrap_or_else(|| "unknown error".into())
 }
 
-/// Capture one window through ScreenCaptureKit, whatever covers it.
-pub fn capture(id: u32) -> Result<Image, String> {
+/// Capture one window through ScreenCaptureKit, whatever covers it. `alone`: without the dialogs that hang on it.
+pub fn capture(id: u32, alone: bool) -> Result<Image, String> {
     struct Shared(Retained<AnyObject>);
     // SAFETY: ScreenCaptureKit content objects are immutable once delivered.
     unsafe impl Send for Shared {}
@@ -425,6 +426,10 @@ pub fn capture(id: u32) -> Result<Image, String> {
             let _: () = msg_send![&*config, setHeight: (h * fit).round() as usize];
             let _: () = msg_send![&*config, setShowsCursor: false];
             let _: () = msg_send![&*config, setIgnoreShadowsSingleWindow: true];
+            // Since macOS 14.2.
+            if alone && msg_send![&*config, respondsToSelector: sel!(setIncludeChildWindows:)] {
+                let _: () = msg_send![&*config, setIncludeChildWindows: false];
+            }
             let _: () = msg_send![
                 AnyClass::get(c"SCScreenshotManager").ok_or("screenshots need macOS 14")?,
                 captureImageWithFilter: &*filter,
@@ -436,6 +441,18 @@ pub fn capture(id: u32) -> Result<Image, String> {
     })?;
     let image = rx.recv_timeout(CAPTURE_WAIT).map_err(|_| "the capture timed out")??;
     rgba(&image)
+}
+
+/// An image of our own as the system's kind.
+pub(super) fn cg_image(width: u32, height: u32, rgba: &mut [u8]) -> Result<Cf, String> {
+    let (width, height) = (width as usize, height as usize);
+    let space = unsafe { Cf::owned(CGColorSpaceCreateDeviceRGB()) }.ok_or("no colour space")?;
+    let context = unsafe {
+        Cf::owned(CGBitmapContextCreate(rgba.as_mut_ptr().cast(), width, height, 8, width * 4, space.raw(), 5 | (4 << 12)))
+    }
+    .ok_or("no bitmap for the image")?;
+    // The image has a copy of the pixels.
+    unsafe { Cf::owned(CGBitmapContextCreateImage(context.raw())) }.ok_or_else(|| "no image of the bitmap".to_string())
 }
 
 fn rgba(image: &Cf) -> Result<Image, String> {

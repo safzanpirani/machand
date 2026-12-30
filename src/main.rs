@@ -6,6 +6,8 @@ mod front;
 #[cfg(any(target_os = "macos", test))]
 mod hands;
 mod keys;
+#[cfg(any(target_os = "macos", test))]
+mod reading;
 mod roles;
 
 #[cfg(target_os = "macos")]
@@ -104,6 +106,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("serve") => serve(),
+        // The daemon starts itself this way to read the text in an image.
+        #[cfg(target_os = "macos")]
+        Some("read-image") => {
+            mac::read::serve(args.get(1).is_some_and(|how| how == "exact"));
+            ExitCode::SUCCESS
+        }
         Some("permissions") => call(json!({"method": "permissions", "request": args.iter().any(|a| a == "--request")}), None, 60_000),
         Some("call") => {
             let (mut op, mut out, mut deadline) = (None, None, 10_000u64);
