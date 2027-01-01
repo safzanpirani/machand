@@ -41,6 +41,8 @@ struct Last {
     window: u32,
     size: (i32, i32),
     picture: u64,
+    /// Of each line of pixels.
+    lines: Vec<u64>,
     reading: Reading,
 }
 
@@ -114,11 +116,39 @@ pub fn window(id: u32, rect: Rect, until: Instant) -> Result<Reading, String> {
     let icons = icons(pixels(&image), scale, &found.unwrap_or_default(), &mut texts, before.as_ref().map(|b| &b.reading));
     let reading = Reading { texts: in_rows(texts), icons, rough };
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    last.push_back(Last { window: id, size, picture, reading: reading.clone() });
+    let lines = (0..image.height as i32).map(|y| line(&image, y)).collect();
+    last.push_back(Last { window: id, size, picture, lines, reading: reading.clone() });
     while last.len() > KEPT {
         last.pop_front();
     }
     Ok(reading)
+}
+
+fn line(image: &Image, y: i32) -> u64 {
+    pixels(image).fingerprint(Rect::new(0, y, image.width as i32, 1))
+}
+
+/// Where a text or an icon of the last reading stands, if not one pixel beside it has changed since, from the left edge of
+/// the window to the right one. Then it need not be read again, which takes up to a second. None: nobody knows.
+pub fn unchanged(window: u32, rect: Rect, seen: i32) -> Option<Rect> {
+    let find = |reading: &Reading| {
+        let text = reading.texts.iter().find(|t| t.id == seen).map(|t| t.rect);
+        text.or_else(|| reading.icons.iter().find(|i| i.id == seen).map(|i| i.rect))
+    };
+    let band = |place: Rect, lines: usize| {
+        let to = |y: i32| ((f64::from(y) * lines as f64 / f64::from(rect.height.max(1))) as usize).min(lines);
+        to(place.y)..to(place.y + place.height)
+    };
+    let (place, lines, height) = {
+        let last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = last.iter().find(|l| l.window == window && l.size == (rect.width, rect.height))?;
+        let place = find(&last.reading)?;
+        (place, last.lines[band(place, last.lines.len())].to_vec(), last.lines.len())
+    };
+    let image = screen::capture(window, true).ok()?;
+    let now = band(place, height);
+    let same = image.height as usize == height && !now.is_empty() && now.zip(lines).all(|(y, before)| line(&image, y as i32) == before);
+    same.then_some(place)
 }
 
 fn in_points(r: Rect, scale: f64) -> Rect {
