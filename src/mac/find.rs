@@ -17,7 +17,7 @@ const MODEL: [(&str, &[u8]); 4] = [
     ("weights/weight.bin", include_bytes!("../../models/boxes/weights/weight.bin")),
 ];
 /// Another model needs another name here.
-const FOLDER: &str = "MacHand/boxes-1.mlmodelc";
+const FOLDER: &str = "MacHand/boxes-2.mlmodelc";
 
 #[link(name = "CoreML", kind = "framework")]
 unsafe extern "C" {}

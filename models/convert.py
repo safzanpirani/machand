@@ -1,8 +1,7 @@
-"""Makes models/boxes from the published Aether v6 nano. Needs Xcode's coremlcompiler.
+"""Makes models/boxes from boxes.onnx, which is Aether v6 nano trained further. Needs Xcode's coremlcompiler.
 
-curl -LO https://huggingface.co/minpeter/aether/resolve/main/aether-v6-nano.onnx
 uv run --python 3.12 --with torch==2.7.0 --with torchvision --with coremltools --with onnx --with onnxsim --with onnx2torch --with onnxruntime \
-  models/convert.py aether-v6-nano.onnx models/boxes
+  models/convert.py boxes.onnx models/boxes
 
 The model keeps counting in 32 bits and only its weights are stored in 8: in 16 bits it finds fewer controls on the processor.
 """
@@ -70,7 +69,7 @@ def main(source: str, to: Path) -> None:
     weights = optimize.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8", granularity="per_channel", weight_threshold=512)
     small = optimize.linear_quantize_weights(full, optimize.OptimizationConfig(global_config=weights))
     small.author, small.license = "minpeter", "Apache-2.0"
-    small.short_description = "Aether v6 nano: where the controls in a screenshot are. Converted for Core ML, weights in 8 bits."
+    small.short_description = "Aether v6 nano, trained further on desktop apps: where the controls in a screenshot are. For Core ML, weights in 8 bits."
     with tempfile.TemporaryDirectory() as folder:
         small.save(f"{folder}/boxes.mlpackage")
         subprocess.run(["xcrun", "coremlcompiler", "compile", f"{folder}/boxes.mlpackage", folder], check=True, stdout=subprocess.DEVNULL)

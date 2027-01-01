@@ -1,5 +1,6 @@
 //! Where the boxes of controls are in an image: what the model is given, what its answer means, and how a box without any
-//! text is called. The model is Aether v6 nano, which finds controls but does not say what they are.
+//! text is called. The model is Aether v6 nano, trained further on windows of desktop
+//! apps. It finds controls but does not say what they are.
 
 use crate::reading::{Pixels, Seen, in_rows};
 use serde::{Deserialize, Serialize};

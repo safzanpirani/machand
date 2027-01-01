@@ -1,7 +1,7 @@
 [
   {
     "metadataOutputVersion" : "3.0",
-    "shortDescription" : "Aether v6 nano: where the controls in a screenshot are. Converted for Core ML, weights in 8 bits.",
+    "shortDescription" : "Aether v6 nano, trained further on desktop apps: where the controls in a screenshot are. For Core ML, weights in 8 bits.",
     "outputSchema" : [
       {
         "hasShapeFlexibility" : "0",
@@ -76,7 +76,7 @@
       "Select" : 9,
       "Ios16.relu" : 62,
       "Ios16.softmax" : 8,
-      "Ios17.add" : 105,
+      "Ios17.add" : 106,
       "Ios17.realDiv" : 21,
       "Ios17.logicalAnd" : 3
     },

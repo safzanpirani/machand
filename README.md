@@ -76,7 +76,7 @@ A name that does not exist gets an error with the names that do: `"code":"not_fo
 - Rows that are scrolled out of sight are left out of a reading. Ask with `"include_offscreen":true` for all of them.
 - `observe` stops after `max_nodes` controls (600, or up to 5000 if you ask for them) and `find` after 5000. Then the answer has `"truncated":true`, and what it does not name may still be in the window.
 - Programs that sleep while they are in the background answer slowly there. In the Godot editor a key can take seconds, and a request can run out of time.
-- Of a window that names no controls, machand lists the texts and the icons it finds in the picture. An icon is called by what stands beside it, such as `icon 2 after "Filter Nodes"`: what it does, and whether it is greyed out, only a picture tells. Of 162 texts in five test windows 158 were read right. Of 375 controls in 20 windows that do name them, the icon finder alone found 339; it also marks a few places where nothing is.
+- Of a window that names no controls, machand lists the texts and the icons it finds in the picture. An icon is called by what stands beside it, such as `icon 2 after "Filter Nodes"`: what it does, and whether it is greyed out, only a picture tells. Of 162 texts in five test windows 158 were read right. In 132 pictures of 25 apps that its model never saw, 94 % of all controls can be pressed by a listed text or icon. It also marks places where nothing is, most of all in drawings and tables.
 - After an update macOS needs 15 to 50 seconds to get its text recognition ready. Until then such texts are read in a quicker and rougher way, which mixes up letters and digits. Their `class_name` is then `picture, read roughly` instead of `picture`.
 
 ## Install
