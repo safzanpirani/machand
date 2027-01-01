@@ -35,3 +35,7 @@ the MIT licence with the same terms as above.
 What the private window-server calls in src/mac/input.rs do was also learned from agent-desktop
 (https://github.com/vercel-labs/agent-desktop), licensed under the Apache License, Version 2.0. The
 text of that licence is in LICENSE-APACHE.
+
+The model in models/boxes, which is built into the program, is Aether v6 nano (https://github.com/minpeter/aether),
+Copyright 2026 minpeter, used under the Apache License 2.0, whose text is in LICENSE-APACHE. It was changed: converted
+for Core ML and its weights stored in 8 bits, by models/convert.py.

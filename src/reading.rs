@@ -8,6 +8,9 @@ use winhand_proto::geometry::Rect;
 pub struct Seen {
     pub text: String,
     pub rect: Rect,
+    /// Perhaps an icon that was taken for a letter or two.
+    #[serde(default)]
+    pub doubtful: bool,
     /// Stays the same while the text stands where it is.
     #[serde(default, skip)]
     pub id: i32,
@@ -18,8 +21,14 @@ pub struct Seen {
 
 impl Seen {
     pub fn new(text: impl Into<String>, rect: Rect) -> Self {
-        Self { text: text.into(), rect, id: 0, print: 0 }
+        Self { text: text.into(), rect, doubtful: false, id: 0, print: 0 }
     }
+}
+
+/// Whether a text that the reader was not sure of can be an icon. Of a number or the label of a field, such as "X:", that
+/// would be wrong more often than right.
+pub fn can_be_an_icon(text: &str) -> bool {
+    text.chars().filter(|c| c.is_alphanumeric()).count() <= 2 && !text.contains(|c: char| c.is_ascii_digit() || c == ':')
 }
 
 /// Four bytes for each pixel, line by line.
@@ -31,7 +40,7 @@ pub struct Pixels<'a> {
 }
 
 impl Pixels<'_> {
-    fn at(&self, x: i32, y: i32) -> [u8; 3] {
+    pub fn at(&self, x: i32, y: i32) -> [u8; 3] {
         let at = (y as usize * self.width as usize + x as usize) * 4;
         [self.rgba[at], self.rgba[at + 1], self.rgba[at + 2]]
     }
@@ -50,7 +59,7 @@ impl Pixels<'_> {
         h
     }
 
-    fn inside(&self, r: Rect) -> Rect {
+    pub fn inside(&self, r: Rect) -> Rect {
         let (width, height) = (self.width as i32, self.height as i32);
         let (x, y) = (r.x.clamp(0, width), r.y.clamp(0, height));
         Rect::new(x, y, (r.x + r.width).clamp(x, width) - x, (r.y + r.height).clamp(y, height) - y)
@@ -256,6 +265,12 @@ mod tests {
 
     fn seen(text: &str, x: i32, y: i32, width: i32) -> Seen {
         Seen::new(text, Rect::new(x, y, width, 12))
+    }
+
+    #[test]
+    fn a_letter_can_be_an_icon_and_a_number_or_a_label_cannot() {
+        assert!(["ö", "ЛU", "a", "• V"].iter().all(|t| can_be_an_icon(t)));
+        assert!(!["X:", "3", "60", "Disk", "O0"].iter().any(|t| can_be_an_icon(t)));
     }
 
     #[test]
