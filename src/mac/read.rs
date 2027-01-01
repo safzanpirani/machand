@@ -135,18 +135,19 @@ pub fn unchanged(window: u32, rect: Rect, seen: i32) -> Option<Rect> {
         let text = reading.texts.iter().find(|t| t.id == seen).map(|t| t.rect);
         text.or_else(|| reading.icons.iter().find(|i| i.id == seen).map(|i| i.rect))
     };
-    let band = |place: Rect, lines: usize| {
+    let band = |(top, bottom): (i32, i32), lines: usize| {
         let to = |y: i32| ((f64::from(y) * lines as f64 / f64::from(rect.height.max(1))) as usize).min(lines);
-        to(place.y)..to(place.y + place.height)
+        to(top)..to(bottom)
     };
-    let (place, lines, height) = {
+    let (place, row, lines, height) = {
         let last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
         let last = last.iter().find(|l| l.window == window && l.size == (rect.width, rect.height))?;
         let place = find(&last.reading)?;
-        (place, last.lines[band(place, last.lines.len())].to_vec(), last.lines.len())
+        let row = boxes::row_of(place, &last.reading.texts);
+        (place, row, last.lines[band(row, last.lines.len())].to_vec(), last.lines.len())
     };
     let image = screen::capture(window, true).ok()?;
-    let now = band(place, height);
+    let now = band(row, height);
     let same = image.height as usize == height && !now.is_empty() && now.zip(lines).all(|(y, before)| line(&image, y as i32) == before);
     same.then_some(place)
 }

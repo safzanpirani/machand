@@ -214,8 +214,11 @@ pub fn find_again<'a>(texts: &'a [Seen], before: &[Seen], text: &str, rect: Rect
     let old = rect.center();
     let near = |t: &Seen| (t.rect.center().y - old.y).abs() <= 4 && (t.rect.x - rect.x).abs() <= 6;
     if let Some(there) = texts.iter().find(|t| near(t)) {
-        // The same letters are not read the same way every time.
-        return alike(&there.text, text).then_some(there);
+        // A word such as "Delete" can be in every row of a list. When a row above goes, the next one stands in its place, and
+        // only its neighbours tell. The same letters are not read the same way every time.
+        let many = before.iter().filter(|t| t.text == text).count() > 1;
+        let same_row = !many || beside(before, text, rect) == beside(texts, text, there.rect);
+        return (alike(&there.text, text) && same_row).then_some(there);
     }
     // Of two that were there, the one that is left may be the other one. And after a list was scrolled, a date or an amount
     // that was in one row shows in another one, which its neighbours tell.
@@ -265,6 +268,19 @@ mod tests {
 
     fn seen(text: &str, x: i32, y: i32, width: i32) -> Seen {
         Seen::new(text, Rect::new(x, y, width, 12))
+    }
+
+    #[test]
+    fn a_word_that_is_in_every_row_is_not_pressed_in_the_row_that_moved_up() {
+        let row = |name: &str, y: i32| [seen(name, 10, y, 60), seen("Delete", 300, y, 40)];
+        let before = [row("Harbor", 20), row("Lantern", 50), row("Quarry", 80)].concat();
+        let place = Rect::new(300, 50, 40, 12);
+        assert!(find_again(&before, &before, "Delete", place).is_some());
+        let after = [row("Lantern", 20), row("Quarry", 50)].concat();
+        assert!(find_again(&after, &before, "Delete", place).is_none());
+        // A text that is there once does not depend on its neighbours, such as a clock.
+        let clock = |time: &str| [seen("Save", 10, 20, 40), seen(time, 300, 20, 40)];
+        assert!(find_again(&clock("18:49"), &clock("18:48"), "Save", Rect::new(10, 20, 40, 12)).is_some());
     }
 
     #[test]

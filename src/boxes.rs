@@ -242,6 +242,13 @@ pub fn row_stayed(place: Rect, before: &[Seen], now: &[Seen]) -> bool {
     all_in(before, now) && all_in(now, before)
 }
 
+/// From where to where the row of a place reaches, from top to bottom. A text beside a small icon is higher than the icon,
+/// and "E" and "F" differ only at the bottom.
+pub fn row_of(place: Rect, texts: &[Seen]) -> (i32, i32) {
+    texts.iter().map(|t| t.rect).filter(|r| beside(place, *r))
+        .fold((place.y, place.y + place.height), |(top, bottom), r| (top.min(r.y), bottom.max(r.y + r.height)))
+}
+
 fn name(place: Rect, places: &[Rect], texts: &[Seen]) -> String {
     let what = if place.width.max(place.height) <= ICON { "icon" } else { "empty box" };
     let row: Vec<(Rect, Option<&str>)> = places.iter().map(|p| (*p, None))
@@ -461,5 +468,12 @@ mod tests {
         assert!(!row_stayed(bin, &before, &[seen(5, 10, 14), seen(2, 720, 14)]));
         assert!(!row_stayed(bin, &before, &[seen(2, 720, 14)]));
         assert!(!row_stayed(bin, &before[1..], &before));
+    }
+
+    #[test]
+    fn a_row_is_as_high_as_the_texts_beside_a_small_icon() {
+        let texts = [Seen::new("Section E", Rect::new(40, 8, 90, 24)), text("Next row", 40, 44, 90)];
+        assert_eq!(row_of(Rect::new(10, 15, 10, 10), &texts), (8, 32));
+        assert_eq!(row_of(Rect::new(10, 80, 10, 10), &texts), (80, 90));
     }
 }

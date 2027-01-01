@@ -1064,6 +1064,7 @@ impl Engine {
         let in_window = |r: Rect| Rect::new(r.x - corner.x, r.y - corner.y, r.width, r.height);
         let before: Vec<_> = listing.iter().filter(|n| is_seen(n) && !is_icon(n)).map(|n| reading::Seen::new(&n.name, in_window(n.rect))).collect();
         if let Some(place) = node.runtime_id.first().and_then(|id| read::unchanged(window, t.rect, *id)).filter(|r| *r == in_window(node.rect)) {
+            in_time()?;
             let at = place.center();
             return Ok(Some((ElementTarget::Point { x: at.x, y: at.y, expect_frame: Some(t.rect) }, node.name.clone())));
         }
