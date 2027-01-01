@@ -228,12 +228,25 @@ pub fn names(places: &[Rect], texts: &[Seen]) -> Vec<String> {
     places.iter().map(|place| name(*place, places, texts)).collect()
 }
 
+/// Whether something stands in one row with a place.
+fn beside(place: Rect, r: Rect) -> bool {
+    (r.center().y - place.center().y).abs() * 2 <= r.height.max(place.height).min(ICON)
+}
+
+/// Whether the row of a place still holds the same texts, however far away they are. When the rows of a list moved up by
+/// one, each of them has the same icon where the one before had it, and only the texts tell that it is another row.
+pub fn row_stayed(place: Rect, before: &[Seen], now: &[Seen]) -> bool {
+    let all_in = |some: &[Seen], others: &[Seen]| {
+        some.iter().filter(|t| !t.doubtful && beside(place, t.rect)).all(|t| others.iter().any(|o| o.id == t.id))
+    };
+    all_in(before, now) && all_in(now, before)
+}
+
 fn name(place: Rect, places: &[Rect], texts: &[Seen]) -> String {
     let what = if place.width.max(place.height) <= ICON { "icon" } else { "empty box" };
-    let beside = |r: Rect| r != place && (r.center().y - place.center().y).abs() * 2 <= r.height.max(place.height).min(ICON);
     let row: Vec<(Rect, Option<&str>)> = places.iter().map(|p| (*p, None))
         .chain(texts.iter().filter(|t| !t.doubtful).map(|t| (t.rect, Some(t.text.as_str()))))
-        .filter(|(r, _)| beside(*r))
+        .filter(|(r, _)| *r != place && beside(place, *r))
         .collect();
     // From here to one side: how many icons come before the first text, which one it is, and how far it is.
     let walk = |right: bool| {
@@ -304,9 +317,9 @@ impl Look {
         self.0.is_empty()
     }
 
+    /// No cell may differ much. On average two filled buttons are nearly the same, whatever is drawn on them.
     pub fn is_like(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self.0.iter().zip(&other.0).map(|(a, b)| a * b).sum::<f32>() >= 0.85 * self.0.len() as f32
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| (a - b).abs() <= 0.5)
     }
 }
 
@@ -418,5 +431,35 @@ mod tests {
         assert!(!bright.is_like(&other));
         let plain = look(&draw(30, 30, play));
         assert!(plain.is_plain() && !plain.is_like(&bright));
+    }
+
+    #[test]
+    fn two_filled_buttons_with_different_signs_do_not_look_the_same() {
+        // A white button on black, with a minus or a plus in the middle.
+        let button = |ink: u8, paper: u8, plus: bool| {
+            let rgba: Vec<u8> = (0..48 * 48).flat_map(|i| {
+                let (x, y): (i32, i32) = (i % 48 - 24, i / 48 - 24);
+                let sign = x.abs() < 10 && y.abs() < 2 || plus && y.abs() < 10 && x.abs() < 2;
+                let v = if sign || x * x + y * y >= 22 * 22 { ink } else { paper };
+                [v, v, v, 255]
+            }).collect();
+            Look::of(Pixels { width: 48, height: 48, rgba: &rgba }, Rect::new(0, 0, 48, 48))
+        };
+        assert!(button(20, 200, false).is_like(&button(60, 120, false)));
+        assert!(!button(20, 200, false).is_like(&button(20, 200, true)));
+    }
+
+    #[test]
+    fn an_icon_is_of_another_row_when_any_text_beside_it_is_another_one() {
+        let seen = |id: i32, x: i32, y: i32| Seen { id, ..text("", x, y, 60) };
+        let bin = Rect::new(800, 10, 20, 20);
+        // A name far to the left and a word that is in every row.
+        let before = [seen(1, 10, 14), seen(2, 720, 14), seen(3, 10, 44)];
+        assert!(row_stayed(bin, &before, &before));
+        // Another row may change.
+        assert!(row_stayed(bin, &before, &[seen(1, 10, 14), seen(2, 720, 14), seen(4, 10, 44)]));
+        assert!(!row_stayed(bin, &before, &[seen(5, 10, 14), seen(2, 720, 14)]));
+        assert!(!row_stayed(bin, &before, &[seen(2, 720, 14)]));
+        assert!(!row_stayed(bin, &before[1..], &before));
     }
 }

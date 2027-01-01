@@ -12,7 +12,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{Encode, Encoding, RefEncode, msg_send};
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io::{Read, Write};
@@ -97,8 +97,7 @@ pub fn window(id: u32, rect: Rect, until: Instant) -> Result<Reading, String> {
         pixels(&image).fingerprint(Rect::new(to(r.x), to(r.y), to(r.width), to(r.height)))
     };
     for t in &mut texts {
-        let to = |v: i32| (f64::from(v) / scale).round() as i32;
-        t.rect = Rect::new(to(t.rect.x), to(t.rect.y), to(t.rect.width).max(1), to(t.rect.height).max(1));
+        t.rect = in_points(t.rect, scale);
         // One image is not read exactly like the next, so a text whose part of the image stayed keeps what it said.
         let old = before.as_ref().filter(|b| b.reading.rough == rough)
             .and_then(|b| b.reading.texts.iter().find(|o| at_same_place(o.rect, t.rect)));
@@ -112,7 +111,7 @@ pub fn window(id: u32, rect: Rect, until: Instant) -> Result<Reading, String> {
     }
     // Without the icons the texts are still worth having. But then the same image is looked at again the next time.
     let picture = if found.is_ok() { picture } else { !picture };
-    let icons = icons(pixels(&image), scale, &found.unwrap_or_default(), &mut texts, before.as_ref().map_or(&[], |b| &b.reading.icons));
+    let icons = icons(pixels(&image), scale, &found.unwrap_or_default(), &mut texts, before.as_ref().map(|b| &b.reading));
     let reading = Reading { texts: in_rows(texts), icons, rough };
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
     last.push_back(Last { window: id, size, picture, reading: reading.clone() });
@@ -122,14 +121,33 @@ pub fn window(id: u32, rect: Rect, until: Instant) -> Result<Reading, String> {
     Ok(reading)
 }
 
+fn in_points(r: Rect, scale: f64) -> Rect {
+    let to = |v: i32| (f64::from(v) / scale).round() as i32;
+    Rect::new(to(r.x), to(r.y), to(r.width).max(1), to(r.height).max(1))
+}
+
+/// What a window with this image would be listed with, in points. For tests with saved images: `machand read-image "list 2"`.
+fn listing(width: u32, height: u32, rgba: Vec<u8>, scale: f64) -> Result<Value, String> {
+    let image = Image { width, height, rgba };
+    let found = find::boxes(pixels(&image), scale)?;
+    let mut texts = recognize(width, height, image.rgba.clone(), true)?;
+    for t in &mut texts {
+        t.rect = in_points(t.rect, scale);
+    }
+    let icons = icons(pixels(&image), scale, &found, &mut texts, None);
+    let icons: Vec<Value> = icons.iter().map(|i| json!({"name": i.name, "rect": i.rect})).collect();
+    Ok(json!({"texts": texts, "icons": icons}))
+}
+
 /// One image does not give exactly the boxes of the next. So an earlier icon stays while its place looks as it did.
-fn icons(image: Pixels, scale: f64, found: &[Found], texts: &mut Vec<Seen>, before: &[Icon]) -> Vec<Icon> {
+fn icons(image: Pixels, scale: f64, found: &[Found], texts: &mut Vec<Seen>, before: Option<&Reading>) -> Vec<Icon> {
+    let (old_texts, old_icons) = before.map_or((&[][..], &[][..]), |b| (&b.texts, &b.icons));
     let look = |r: Rect| {
         let to = |v: i32| (f64::from(v) * scale) as i32;
         Look::of(image, Rect::new(to(r.x), to(r.y), to(r.width), to(r.height)))
     };
     let to = |v: f32| (f64::from(v) / scale) as f32;
-    let old = before.iter().filter(|i| look(i.rect).is_like(&i.look));
+    let old = old_icons.iter().filter(|i| look(i.rect).is_like(&i.look));
     // The surest come first, and nothing is as sure as what was there before.
     let boxes: Vec<Found> = old.clone().map(|i| i.rect)
         .map(|r| Found { left: r.x as f32, top: r.y as f32, right: (r.x + r.width) as f32, bottom: (r.y + r.height) as f32, score: 1.0 })
@@ -138,8 +156,10 @@ fn icons(image: Pixels, scale: f64, found: &[Found], texts: &mut Vec<Seen>, befo
     let places: Vec<(Rect, Look)> = boxes::without_text(&boxes, texts).into_iter().map(|r| (r, look(r))).filter(|(_, l)| !l.is_plain()).collect();
     let names = boxes::names(&places.iter().map(|p| p.0).collect::<Vec<_>>(), texts);
     places.into_iter().zip(names).map(|((rect, look), name)| {
-        // The same icon in each row of a list that was scrolled has another name now.
-        let id = old.clone().find(|o| o.rect == rect && o.name == name).map_or_else(|| NEXT.fetch_add(1, Ordering::Relaxed), |o| o.id);
+        // In a list that was scrolled the same icon is in each row. Then its name or its row is another one now.
+        let same = old.clone().find(|o| o.rect == rect && o.name == name && boxes::row_stayed(rect, old_texts, texts));
+        // The first look stays too, or an icon could turn into another one in small steps.
+        let (id, look) = same.map_or_else(|| (NEXT.fetch_add(1, Ordering::Relaxed), look), |o| (o.id, o.look.clone()));
         Icon { name, rect, id, look }
     }).collect()
 }
@@ -276,9 +296,12 @@ pub fn serve(how: &str) {
             let (width, height) = (side(0), side(4));
             bytes.drain(..8);
             if bytes.len() == width as usize * height as usize * 4 {
-                match how.strip_prefix("boxes ") {
-                    Some(scale) => find::boxes(Pixels { width, height, rgba: &bytes }, scale.parse().unwrap_or(2.0)).map(|found| json!(found)),
-                    None => recognize(width, height, bytes, how == "exact").map(|texts| json!(texts)),
+                let (what, scale) = how.split_once(' ').unwrap_or((how, ""));
+                let scale = scale.parse().unwrap_or(2.0);
+                match what {
+                    "boxes" => find::boxes(Pixels { width, height, rgba: &bytes }, scale).map(|found| json!(found)),
+                    "list" => listing(width, height, bytes, scale),
+                    _ => recognize(width, height, bytes, what == "exact").map(|texts| json!(texts)),
                 }
             } else { Err("the image is not whole".into()) }
         }

@@ -530,11 +530,13 @@ impl Engine {
             .filter(|n| n.depth > 0 && n.rect.height <= 64 && !matches!(n.role.as_str(), "Group" | "Pane" | "Custom" | "ToolBar"))
             .map(|n| n.rect)
             .collect();
-        let origin = t.rect;
-        let icons: Vec<_> = reading.icons.into_iter()
-            .filter(|i| !listed.iter().any(|r| overlaps(*r, Rect::new(origin.x + i.rect.x, origin.y + i.rect.y, i.rect.width, i.rect.height))))
-            .collect();
-        let texts = reading.texts.into_iter().filter(|s| !reading::is_of_title(s, &t.title)).collect();
+        let is_in = |rects: &[Rect], r: Rect| rects.iter().any(|o| overlaps(*o, Rect::new(t.rect.x + r.x, t.rect.y + r.y, r.width, r.height)));
+        let mut icons: Vec<_> = reading.icons.into_iter().filter(|i| !is_in(&listed, i.rect) && !is_in(&kept_back, i.rect)).collect();
+        let mut texts: Vec<_> = reading.texts.into_iter().filter(|s| !is_in(&kept_back, s.rect)).collect();
+        // The names quote what stands beside an icon, so they are made again without what is kept back.
+        let names = boxes::names(&icons.iter().map(|i| i.rect).collect::<Vec<_>>(), &texts);
+        icons.iter_mut().zip(names).for_each(|(icon, name)| icon.name = name);
+        texts.retain(|s| !reading::is_of_title(s, &t.title));
         for seen in boxes::among(texts, &icons) {
             let is_icon = icons.iter().any(|i| i.id == seen.id);
             if nodes.len() >= scope.max_nodes {
@@ -542,10 +544,8 @@ impl Engine {
                 break;
             }
             let node = seen_node(seen, is_icon, reading.rough, nodes.len(), t.rect);
-            if !kept_back.iter().any(|r| overlaps(*r, node.rect)) {
-                elements.push(Listed { el: t.root.clone(), own_name: node.name.clone(), named_by: None });
-                nodes.push(node);
-            }
+            elements.push(Listed { el: t.root.clone(), own_name: node.name.clone(), named_by: None });
+            nodes.push(node);
         }
         Ok(!reading.rough)
     }
@@ -1066,7 +1066,7 @@ impl Engine {
         let now = read::window(window, t.rect, deadline()).map_err(|e| stale(&format!("the window could not be looked at: {e}")))?;
         in_time()?;
         let there = if is_icon(&node) {
-            now.icons.iter().find(|i| node.runtime_id == [i.id]).map(|i| (i.rect, i.name.clone()))
+            now.icons.iter().find(|i| node.runtime_id == [i.id]).map(|i| (i.rect, node.name.clone()))
         } else {
             reading::find_again(&now.texts, &before, &node.name, in_window(node.rect)).map(|s| (s.rect, s.text.clone()))
         };
