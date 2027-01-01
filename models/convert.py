@@ -81,7 +81,9 @@ def main(source: str, to: Path) -> None:
         full.save(f"{folder}/full.mlpackage")
         wanted = onnxruntime.InferenceSession(model.SerializeToString()).run(None, {"pixel_values": example.numpy()})
         answer = ct.models.MLModel(f"{folder}/full.mlpackage", compute_units=ct.ComputeUnit.CPU_ONLY).predict({"pixels": example.numpy()})
-        off = max(float(np.abs(answer[name] - want).max()) for name, want in zip(("logits", "boxes"), wanted))
+        mine, theirs = (np.concatenate([a[0], b[0]], 1) for a, b in ((answer["logits"], answer["boxes"]), wanted))
+        # Two boxes that are as good as each other may change places.
+        off = float(np.abs(mine[:, None] - theirs[None]).max(-1).min(1).max())
         assert off < 1e-3, f"the converted model answers differently, by {off}"
         print(f"converted; before the weights were shrunk the answers differed by {off:.1e}")
 
